@@ -4,10 +4,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod endpoint;
 pub mod error;
 pub mod identity;
 pub mod route;
+
+pub use bridge::{
+    BROADCAST_SLOT, BoundBridgeAddrs, BridgePorts, ClientBridgeConfig, ClientLoopbackBridge,
+    GameplayDatagram, HOST_SLOT, HostConnectionDemux, HostDemuxConfig, HostUpstreamTargets,
+    PeerMeshRouter, StreamHeader, TunnelChannel,
+};
 
 pub use endpoint::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_ONLINE_TIMEOUT, DEFAULT_RECONNECT_BASE_DELAY,
