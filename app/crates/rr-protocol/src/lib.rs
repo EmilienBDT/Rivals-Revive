@@ -5,9 +5,20 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod fire2;
+pub mod tdf;
 pub mod tls;
 
 pub use error::ProtocolError;
+pub use fire2::{
+    FIRE2_EXTENDED_HEADER_LEN, FIRE2_HEADER_LEN, FIRE2_OPT_EXTENDED_SIZE, Fire2Frame,
+    Fire2MessageType, MAX_FIRE2_PAYLOAD_LEN,
+};
+pub use tdf::{
+    MAX_TDF_NESTING_DEPTH, TdfField, TdfListItem, TdfTag, TdfValue, TdfVariable, TdfWireType,
+    UNION_UNSET, decode_tdf, decode_varint, dump_tdf, encode_tdf, encode_varint, find_field,
+    sort_fields_ascending, tdf_tag,
+};
 pub use tls::{
     CIPHER_TLS_RSA_WITH_RC4_128_SHA, DEFAULT_CN, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RSA_BITS,
     DEFAULT_VALIDITY_DAYS, HS_CERTIFICATE, HS_CLIENT_HELLO, HS_CLIENT_KEY_EXCHANGE, HS_FINISHED,

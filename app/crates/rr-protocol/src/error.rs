@@ -76,4 +76,16 @@ pub enum ProtocolError {
     /// Peer closed the transport stream cleanly or mid-record.
     #[error("TLS connection closed")]
     ConnectionClosed,
+    /// A `TDF` tag string violated length or ASCII character bounds.
+    #[error("invalid TDF tag: {0}")]
+    InvalidTdfTag(String),
+    /// Decoding a `TDF` (`Heat2`) payload failed (truncated, malformed, or limit exceeded).
+    #[error("TDF decode error: {0}")]
+    TdfDecode(String),
+    /// Encoding a `TDF` (`Heat2`) payload failed (type mismatch or out-of-range value).
+    #[error("TDF encode error: {0}")]
+    TdfEncode(String),
+    /// Decoding or encoding a `Fire2` frame header failed.
+    #[error("Fire2 frame error: {0}")]
+    Fire2Frame(String),
 }
