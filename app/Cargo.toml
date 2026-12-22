@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rr-core",
+    "crates/rr-protocol",
+    "crates/rr-network",
+    "crates/rr-server",
+    "crates/rr-client",
+    "crates/rr-system",
+    "crates/rr-app",
+    "e2e",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["EBONIGHTfr"]
+license = "MPL-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rr-api-types = { path = "../shared/rr-api-types" }
+rr-core = { path = "crates/rr-core" }
+rr-protocol = { path = "crates/rr-protocol" }
+rr-network = { path = "crates/rr-network" }
+rr-server = { path = "crates/rr-server" }
+rr-client = { path = "crates/rr-client" }
+rr-system = { path = "crates/rr-system" }
+
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["full"] }
+tracing = "0.1.45"
+iced = "0.14.0"
+iroh = "1.7.0"
+argon2 = "0.6.0"
+fluent-bundle = "0.16.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-tls"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

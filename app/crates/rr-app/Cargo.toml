@@ -1,0 +1,19 @@
+[package]
+name = "rr-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version = "1.85"
+
+[dependencies]
+rr-api-types.workspace = true
+rr-client.workspace = true
+rr-core.workspace = true
+rr-network.workspace = true
+rr-protocol.workspace = true
+rr-server.workspace = true
+rr-system.workspace = true
+
+[lints]
+workspace = true

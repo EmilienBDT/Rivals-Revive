@@ -1,0 +1,25 @@
+[package]
+name = "rr-api-types"
+version = "0.1.0"
+edition = "2024"
+authors = ["EBONIGHTfr"]
+license = "MPL-2.0"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
