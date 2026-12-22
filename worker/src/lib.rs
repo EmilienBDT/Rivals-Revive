@@ -5,14 +5,10 @@
 
 use worker::{Context, Env, Request, Response, Result, event};
 
-/// Minimal HTTP entrypoint proving `worker-rs` + `rr-api-types` compile cleanly
-/// on `wasm32-unknown-unknown`.
+/// Minimal HTTP entrypoint proving `worker-rs` + `rr-api-types` serialize JSON
+/// cleanly on `wasm32-unknown-unknown`.
 #[allow(clippy::unused_async, clippy::missing_errors_doc)]
 #[event(fetch)]
 pub async fn fetch(_req: Request, _env: Env, _ctx: Context) -> Result<Response> {
-    Response::ok(format!(
-        "Rivals Revive Worker (API {}, protocol v{})",
-        rr_api_types::API_VERSION,
-        rr_api_types::PROTOCOL_VERSION,
-    ))
+    Response::from_json(&rr_api_types::HealthResponse::ok())
 }
