@@ -7,12 +7,12 @@ use std::net::Ipv4Addr;
 use super::auth::{build_get_auth_token_reply, build_login_reply, parse_login_request};
 use super::common::{IpPairAddr, parse_session_key};
 use super::constants::{
-    CMD_AUTH_GET_AUTH_TOKEN, CMD_AUTH_ORIGIN_LOGIN, CMD_REDIRECTOR_GET_SERVER_INSTANCE,
-    CMD_USER_SESSIONS_LOOKUP_USERS, CMD_USER_SESSIONS_RESUME_SESSION,
-    CMD_USER_SESSIONS_SET_USER_INFO_ATTR, CMD_USER_SESSIONS_UPDATE_HARDWARE_FLAGS,
-    CMD_USER_SESSIONS_UPDATE_NETWORK_INFO, CMD_UTIL_FETCH_CLIENT_CONFIG,
-    CMD_UTIL_FILTER_FOR_PROFANITY, CMD_UTIL_GET_TELEMETRY_SERVER, CMD_UTIL_PING,
-    CMD_UTIL_POST_AUTH, CMD_UTIL_PRE_AUTH, CMD_UTIL_USER_SETTINGS_LOAD,
+    CMD_AUTH_GET_AUTH_TOKEN, CMD_AUTH_LIST_USER_ENTITLEMENTS2, CMD_AUTH_ORIGIN_LOGIN,
+    CMD_REDIRECTOR_GET_SERVER_INSTANCE, CMD_USER_SESSIONS_LOOKUP_USERS,
+    CMD_USER_SESSIONS_RESUME_SESSION, CMD_USER_SESSIONS_SET_USER_INFO_ATTR,
+    CMD_USER_SESSIONS_UPDATE_HARDWARE_FLAGS, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO,
+    CMD_UTIL_FETCH_CLIENT_CONFIG, CMD_UTIL_FILTER_FOR_PROFANITY, CMD_UTIL_GET_TELEMETRY_SERVER,
+    CMD_UTIL_PING, CMD_UTIL_POST_AUTH, CMD_UTIL_PRE_AUTH, CMD_UTIL_USER_SETTINGS_LOAD,
     CMD_UTIL_USER_SETTINGS_LOAD_ALL, CMD_UTIL_USER_SETTINGS_SAVE, COMP_AUTHENTICATION,
     COMP_REDIRECTOR, COMP_USER_SESSIONS, COMP_UTIL, DEFAULT_PLAYER_EMAIL, DEFAULT_QOS_PORT,
 };
@@ -29,6 +29,9 @@ use super::util::{
     parse_filter_profanity_request, parse_user_settings_load_request,
 };
 use crate::ProtocolError;
+use crate::dlc::{
+    DlcInventory, parse_list_user_entitlements_request, resolve_list_user_entitlements,
+};
 use crate::fire2::Fire2Frame;
 
 /// Configuration for [`BlazeCoreRouter`].
@@ -83,6 +86,8 @@ pub struct BlazeSessionState {
     pub client_ip: Ipv4Addr,
     /// Authenticated `Blaze` user ID, if logged in or resumed.
     pub uid: Option<i64>,
+    /// Reported `BUID` / `PersonaId` extracted from `listUserEntitlements2` (`1/29`).
+    pub persona_id: Option<i64>,
     /// Display nickname for this session.
     pub persona: Option<String>,
     /// Placeholder email emitted in `FullLoginResponse` / `UserAuthenticated`.
@@ -93,6 +98,8 @@ pub struct BlazeSessionState {
     pub next_notify_seq: u16,
     /// Stored per-user settings (`Util.userSettingsLoad*`).
     pub settings: BTreeMap<String, String>,
+    /// Detected official DLC entitlements for this player session.
+    pub dlc_inventory: DlcInventory,
 }
 
 impl BlazeSessionState {
@@ -102,11 +109,13 @@ impl BlazeSessionState {
         Self {
             client_ip,
             uid: None,
+            persona_id: None,
             persona: None,
             email: DEFAULT_PLAYER_EMAIL.to_owned(),
             addr: IpPairAddr::default(),
             next_notify_seq: 1,
             settings: BTreeMap::new(),
+            dlc_inventory: DlcInventory::base_game(),
         }
     }
 
@@ -252,6 +261,19 @@ impl BlazeCoreRouter {
                     frame.seq,
                     &format!("RR_AUTH_{uid}"),
                 )?)
+            }
+            (COMP_AUTHENTICATION, CMD_AUTH_LIST_USER_ENTITLEMENTS2) => {
+                let req = parse_list_user_entitlements_request(&frame.payload)?;
+                let resolved = resolve_list_user_entitlements(
+                    frame.seq,
+                    &req,
+                    &session.dlc_inventory,
+                    session.uid,
+                )?;
+                if let Some(buid) = resolved.reported_buid {
+                    session.persona_id = Some(buid);
+                }
+                BlazeCoreOutcome::reply_only(resolved.reply)
             }
             (COMP_USER_SESSIONS, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO) => {
                 self.handle_update_network_info(session, frame)?
