@@ -1,7 +1,7 @@
 //! Rivals Revive game server library (cross-platform Windows / Linux).
 //!
 //! Embedded by `rr-app` for local hosting on Windows and executed via the
-//! headless `rr-server` binary on Ubuntu 24 (official public server with
+//! headless `rr-server` binary on Linux (official public server with
 //! `--relay-only` to hide the host's public IP).
 
 /// Returns a short identity banner describing this server build.

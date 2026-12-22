@@ -44,7 +44,7 @@ pub struct IrohEndpointInfo {
     /// Optional custom DERP relay URL used to reach this endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
-    /// When `true`, direct IP addresses are suppressed (used by official Ubuntu 24 node).
+    /// When `true`, direct IP addresses are suppressed (used by official public server nodes).
     pub relay_only: bool,
     /// Negotiated ALPN protocol string (expected [`IROH_ALPN_STR`]).
     pub alpn: String,

@@ -1,5 +1,5 @@
 //! Local application storage layout (`%LOCALAPPDATA%\RivalsRevive` on Windows,
-//! XDG data directory on Linux / Ubuntu 24).
+//! XDG data directory on Linux).
 
 use std::env;
 use std::fs;

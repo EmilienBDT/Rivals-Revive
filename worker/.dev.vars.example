@@ -1,0 +1,8 @@
+# Copy this file to `worker/.dev.vars` (gitignored) for local `wrangler dev`.
+# Never commit real secrets.
+
+# Random secret used to sign/verify HMAC-SHA256 host tokens.
+HOST_TOKEN_SECRET="replace-with-a-long-random-secret-at-least-32-chars"
+
+# Dedicated bearer token authenticating official public server nodes.
+OFFICIAL_HOST_TOKEN="replace-with-a-separate-long-random-secret"

@@ -1,0 +1,33 @@
+name = "rivals-revive-directory"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[vars]
+API_VERSION = "v1"
+PROTOCOL_VERSION = "1"
+ENVIRONMENT = "production"
+
+[[kv_namespaces]]
+binding = "SERVERS_KV"
+id = "5eddce395bee4693af80af3f3cbf5082"
+preview_id = "53f30413cdb343b2a3915c92e977d780"
+
+[[durable_objects.bindings]]
+name = "OFFICIAL_SERVERS"
+class_name = "OfficialServerRegistry"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OfficialServerRegistry"]
+
+# Secrets (set via `wrangler secret put <NAME>` in prod, or in `worker/.dev.vars` locally):
+# - HOST_TOKEN_SECRET    : HMAC-SHA256 signing key for host heartbeat & deregistration tokens
+# - OFFICIAL_HOST_TOKEN  : Dedicated token authenticating official public server nodes
+#
+# Optional custom domain routes (configure when a domain is attached to Cloudflare):
+# routes = [
+#   { pattern = "api.rivals-revive.example/*", zone_name = "rivals-revive.example" }
+# ]

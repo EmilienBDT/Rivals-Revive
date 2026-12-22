@@ -1,6 +1,6 @@
 //! Windows Data Protection API (DPAPI) wrapper for sealing the local master key.
 //!
-//! On non-Windows targets (e.g. headless Ubuntu 24 server), callers rely on strict
+//! On non-Windows targets (e.g. headless Linux server), callers rely on strict
 //! POSIX `0600`/`0700` filesystem permissions enforced by [`crate::security::acl`].
 
 #[cfg(windows)]

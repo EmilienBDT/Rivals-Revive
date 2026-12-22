@@ -8,7 +8,7 @@ use crate::error::CoreError;
 ///
 /// - On Windows: removes inherited ACEs and grants full control only to the current user's SID
 ///   via `icacls` (100% locale-independent because SIDs are never localized).
-/// - On Unix (Ubuntu 24): applies mode `0o700` on directories and `0o600` on files.
+/// - On Unix: applies mode `0o700` on directories and `0o600` on files.
 ///
 /// # Errors
 /// Returns [`CoreError::AclFailed`] if the OS command or permission change fails.

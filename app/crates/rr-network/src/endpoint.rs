@@ -41,7 +41,7 @@ pub struct IrohNodeConfig {
     /// Optional persistent Ed25519 identity key (redacted in `Debug`).
     pub secret_key: Option<SecretKey>,
     /// When `true`, clears IP transports and filters published addresses to relay-only,
-    /// preventing any direct IP address from being exposed (used on the Ubuntu 24 official node).
+    /// preventing any direct IP address from being exposed (used on official public server nodes).
     pub relay_only: bool,
     /// Relay configuration.
     pub relay_setting: IrohRelaySetting,
