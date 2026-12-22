@@ -10,6 +10,7 @@ pub mod dlc;
 pub mod error;
 pub mod fire2;
 pub mod gamemanager;
+pub mod nfs;
 pub mod qos;
 pub mod tdf;
 pub mod tls;
