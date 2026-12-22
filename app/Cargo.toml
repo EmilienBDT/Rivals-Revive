@@ -27,16 +27,26 @@ rr-server = { path = "crates/rr-server" }
 rr-client = { path = "crates/rr-client" }
 rr-system = { path = "crates/rr-system" }
 
+argon2 = "0.6.0"
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
+fluent-bundle = "0.16.0"
+getrandom = "0.4.4"
+iced = "0.14.0"
+iroh = "1.7.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["full"] }
 tracing = "0.1.45"
-iced = "0.14.0"
-iroh = "1.7.0"
-argon2 = "0.6.0"
-fluent-bundle = "0.16.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-tls"] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

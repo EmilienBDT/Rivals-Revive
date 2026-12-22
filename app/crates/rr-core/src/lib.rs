@@ -1,11 +1,12 @@
 //! Core utilities for Rivals Revive: configuration, security/crypto, i18n,
 //! structured logging with secret redaction, and avatar processing.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod config;
 pub mod error;
 pub mod paths;
+pub mod security;
 
 pub use config::{
     AppConfig, AppearanceConfig, CONFIG_SCHEMA_VERSION, CloseBehavior, ConfigLoadReport,
@@ -14,6 +15,11 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use paths::{AppPaths, HOME_ENV_VAR};
+pub use security::{
+    Argon2Params, LocalSecretStore, MasterKey, Redacted, decrypt_with_key, encrypt_with_key,
+    hash_password, hash_password_with_params, redact_secrets, restrict_path_to_current_user,
+    verify_password,
+};
 
 /// Public display name of the application.
 pub const APP_NAME: &str = "Rivals Revive";
