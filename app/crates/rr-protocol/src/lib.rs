@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blaze;
 pub mod error;
 pub mod fire2;
 pub mod tdf;
