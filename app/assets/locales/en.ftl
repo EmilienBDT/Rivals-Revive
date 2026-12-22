@@ -60,6 +60,7 @@ host-status-degraded = Degraded
 host-status-error = Error
 host-uptime-label = Uptime: { $uptime }
 host-ping-label = Ping: { $ms } ms
+host-ping-refresh = Refresh ping
 host-players-count = Players: { $current } / { $max }
 
 host-error-port-in-use = Local port { $port } is already in use by another application.

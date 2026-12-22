@@ -39,8 +39,8 @@ pub const WORKER_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// Directory entry TTL in seconds (2.5x heartbeat interval to absorb brief jitter).
 pub const DIRECTORY_TTL_SECS: u64 = 150;
 
-/// Cadence in seconds for the host latency ping shown in the desktop UI.
-pub const SERVER_PING_INTERVAL_SECS: u64 = 10;
+/// Cadence in seconds for the hosted-server latency ping shown in the desktop UI (1 minute; also supports manual refresh).
+pub const SERVER_PING_INTERVAL_SECS: u64 = 60;
 
 #[cfg(test)]
 mod tests {
@@ -53,7 +53,7 @@ mod tests {
         assert_eq!(IROH_ALPN, IROH_ALPN_STR.as_bytes());
         assert_eq!(WORKER_HEARTBEAT_INTERVAL_SECS, 60);
         assert_eq!(DIRECTORY_TTL_SECS, 150);
-        assert_eq!(SERVER_PING_INTERVAL_SECS, 10);
+        assert_eq!(SERVER_PING_INTERVAL_SECS, 60);
         const { assert!(DIRECTORY_TTL_SECS > WORKER_HEARTBEAT_INTERVAL_SECS * 2) };
     }
 }

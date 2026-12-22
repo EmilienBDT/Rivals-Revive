@@ -1,6 +1,6 @@
 //! Cross-network connectivity for Rivals Revive powered by `iroh`: `QUIC` P2P,
 //! automatic NAT hole-punching, `DERP` relay fallback (`--relay-only`), loopback
-//! bridge (`127.0.0.1`), and latency probes (`10s` interval).
+//! bridge (`127.0.0.1`), and latency probes (`60s` interval with manual refresh).
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod endpoint;
 pub mod error;
 pub mod identity;
+pub mod latency;
 pub mod route;
 
 pub use bridge::{
@@ -24,6 +25,12 @@ pub use error::NetworkError;
 pub use identity::{
     IROH_KEY_CONTEXT, IROH_KEY_FILENAME, endpoint_addr_from_info, format_endpoint_id,
     generate_secret_key, load_or_generate_secret_key, parse_endpoint_id,
+};
+pub use latency::{
+    BatchPingConfig, DEFAULT_BATCH_CONCURRENCY, DEFAULT_PING_INTERVAL, DEFAULT_PING_TIMEOUT,
+    HostPingConfig, HostPingMonitor, PingSample, PingStatus, ServerPingResult,
+    measure_batch_parallel, ping_public_servers, probe_connection_rtt, probe_endpoint_addr,
+    probe_endpoint_info,
 };
 pub use route::{RouteKind, RouteSnapshot, classify_connection_route};
 

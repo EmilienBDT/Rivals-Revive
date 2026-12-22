@@ -48,6 +48,7 @@ fn embedded_en_ftl_parses_cleanly_and_contains_all_core_sections() {
         "host-status-running",
         "host-uptime-label",
         "host-ping-label",
+        "host-ping-refresh",
         "host-players-count",
         "host-error-port-in-use",
         "host-error-port-in-use-fix",
