@@ -41,6 +41,7 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["full"] }
 tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",

@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod error;
+pub mod logging;
 pub mod paths;
 pub mod security;
 
@@ -14,6 +15,10 @@ pub use config::{
     WorkerConfig,
 };
 pub use error::CoreError;
+pub use logging::{
+    LogBuffer, LogEntry, LogFilter, LogLevel, LoggingConfig, LoggingHandle, build_subscriber,
+    init_logging,
+};
 pub use paths::{AppPaths, HOME_ENV_VAR};
 pub use security::{
     Argon2Params, LocalSecretStore, MasterKey, Redacted, decrypt_with_key, encrypt_with_key,
