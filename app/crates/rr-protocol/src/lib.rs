@@ -8,6 +8,7 @@ pub mod blaze;
 pub mod dlc;
 pub mod error;
 pub mod fire2;
+pub mod gamemanager;
 pub mod tdf;
 pub mod tls;
 
