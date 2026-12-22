@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod error;
+pub mod i18n;
 pub mod logging;
 pub mod paths;
 pub mod security;
@@ -15,6 +16,10 @@ pub use config::{
     WorkerConfig,
 };
 pub use error::CoreError;
+pub use i18n::{
+    DEFAULT_LOCALE, EN_FTL, FluentArg, I18n, PLANNED_LOCALES, detect_system_locale,
+    normalize_locale_tag, validate_ftl_source,
+};
 pub use logging::{
     LogBuffer, LogEntry, LogFilter, LogLevel, LoggingConfig, LoggingHandle, build_subscriber,
     init_logging,

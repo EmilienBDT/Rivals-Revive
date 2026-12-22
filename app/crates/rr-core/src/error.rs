@@ -35,4 +35,7 @@ pub enum CoreError {
     /// Restrictive filesystem permissions / NTFS ACLs could not be applied.
     #[error("failed to apply restrictive permissions: {0}")]
     AclFailed(String),
+    /// Internationalization catalog parsing or locale selection failed.
+    #[error("internationalization error: {0}")]
+    I18n(String),
 }
