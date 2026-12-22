@@ -5,7 +5,8 @@ use std::fmt;
 
 use rr_api_types::{ApiError, ApiErrorCode, PROTOCOL_VERSION, ValidationError};
 use serde::Serialize;
-use worker::{Headers, Response};
+use serde::de::DeserializeOwned;
+use worker::{Headers, Request, Response};
 
 /// Optional request header declaring the caller's wire protocol version.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-rivals-protocol-version";
@@ -344,4 +345,24 @@ pub fn error_response(err: &WorkerError) -> worker::Result<Response> {
         .map_err(|e| worker::Error::RustError(format!("error json encode failed: {e}")))?;
     let resp = Response::ok(payload)?.with_status(err.status_code());
     apply_security_headers(resp, err.retry_after_secs())
+}
+
+/// Reads and deserializes a JSON request body bounded by [`MAX_JSON_BODY_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`WorkerError::BadRequest`] on read/parse failure or
+/// [`WorkerError::PayloadTooLarge`] (`413`) when exceeding [`MAX_JSON_BODY_BYTES`].
+pub async fn read_json_body<T: DeserializeOwned>(req: &mut Request) -> Result<T, WorkerError> {
+    let bytes = req
+        .bytes()
+        .await
+        .map_err(|err| WorkerError::BadRequest(format!("failed to read request body: {err}")))?;
+    if bytes.len() > MAX_JSON_BODY_BYTES {
+        return Err(WorkerError::PayloadTooLarge(format!(
+            "request body exceeds {MAX_JSON_BODY_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|err| WorkerError::BadRequest(format!("invalid JSON body: {err}")))
 }

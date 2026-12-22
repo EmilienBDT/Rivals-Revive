@@ -1,12 +1,14 @@
 //! Lightweight online server directory backed by `SERVERS_KV`.
 //!
-//! Full directory logic (registration, 1-minute heartbeats/TTL, public listing,
-//! and private server lookup).
+//! Provides registration, 1-minute heartbeats with automatic TTL expiration,
+//! clean deregistration, public listing, and password-verified private lookup.
 
-use crate::http::WorkerError;
+pub mod service;
+pub mod store;
 
-/// Returns a standardized `501` [`WorkerError`] for directory routes not yet implemented.
-#[must_use]
-pub fn handle_unimplemented(endpoint: &str) -> WorkerError {
-    WorkerError::NotImplemented(format!("endpoint not yet implemented: {endpoint}"))
-}
+pub use service::DirectoryService;
+pub use store::{
+    CloudflareKvStore, DirectoryKv, MemoryDirectoryKv, NAME_INDEX_PREFIX, NameIndexRecord,
+    PRIVATE_PREFIX, PUBLIC_PREFIX, StoredServerRecord, generate_server_id,
+    normalize_server_name_key, server_kv_key,
+};
