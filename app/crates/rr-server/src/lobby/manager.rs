@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use rr_api_types::{DEFAULT_MAX_PLAYERS, is_server_full};
 use rr_core::AppPaths;
@@ -32,6 +33,7 @@ use crate::moderation::{
     AdmissionDecision, BanList, BanRecord, MAX_MODERATION_HISTORY, ModerationActionResult,
     ModerationEvent,
 };
+use crate::telemetry::{ActivityEvent, ServerTelemetry};
 
 /// Default total server player cap (`0` = unlimited across sessions).
 pub const DEFAULT_SERVER_MAX_PLAYERS: u16 = DEFAULT_MAX_PLAYERS;
@@ -208,6 +210,7 @@ pub struct LobbyManager {
     ban_list: BanList,
     moderation_history: VecDeque<ModerationEvent>,
     moderation_tx: broadcast::Sender<ModerationEvent>,
+    telemetry: Option<Arc<ServerTelemetry>>,
 }
 
 impl LobbyManager {
@@ -298,7 +301,14 @@ impl LobbyManager {
             ban_list,
             moderation_history: VecDeque::new(),
             moderation_tx,
+            telemetry: None,
         })
+    }
+
+    /// Attaches a real-time [`ServerTelemetry`] hub receiving structured player,
+    /// session, migration, and moderation activity events.
+    pub fn set_telemetry(&mut self, telemetry: Arc<ServerTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     /// Returns the configured total server player cap (`0` = unlimited).
@@ -791,7 +801,8 @@ impl LobbyManager {
         uid: i64,
         now_secs: i64,
     ) -> Result<(Vec<TargetedNotification>, Vec<i64>), ServerError> {
-        self.online_players.remove(&uid);
+        let before = self.capture_session_state();
+        let removed_info = self.online_players.remove(&uid).map(|r| r.info);
         self.pending_preferences.remove(&uid);
         let (notifications, migrations_started) = self
             .game_manager
@@ -799,6 +810,15 @@ impl LobbyManager {
             .map_err(|err| ServerError::Internal(err.to_string()))?;
         self.refresh_player_sessions();
         self.deliver_to_peers(&notifications, None);
+        self.emit_session_diff(&before, now_secs);
+        if let Some(info) = removed_info {
+            self.emit_activity(ActivityEvent::PlayerLeftServer {
+                uid,
+                display_name: info.display_name,
+                online_players: self.online_count(),
+                at_unix: now_secs,
+            });
+        }
         Ok((notifications, migrations_started))
     }
 
@@ -934,6 +954,7 @@ impl LobbyManager {
             return Ok(LobbyDispatchOutcome::default());
         };
 
+        let before = self.capture_session_state();
         let (reply, notifications, migrations_started) = if frame.command == CMD_START_MATCHMAKING {
             let req = parse_start_matchmaking_request(&frame.payload)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
@@ -964,6 +985,7 @@ impl LobbyManager {
 
         self.refresh_player_sessions();
         let direct_notifications = self.deliver_to_peers(&notifications, Some(caller_uid));
+        self.emit_session_diff(&before, now_secs);
         Ok(LobbyDispatchOutcome {
             reply,
             direct_notifications,
@@ -1035,6 +1057,7 @@ impl LobbyManager {
         let ea_account_id = existing_profile.and_then(|p| p.ea_account_id.clone());
         let avatar_sha256 = existing_profile.and_then(|p| p.avatar_sha256.clone());
 
+        let is_new_online = !self.online_players.contains_key(&uid);
         let record = self
             .online_players
             .entry(uid)
@@ -1068,6 +1091,15 @@ impl LobbyManager {
         }
         if let Some(tx) = disconnect_tx {
             record.disconnect_tx = Some(tx.clone());
+        }
+        if is_new_online {
+            let online_players = self.online_count();
+            self.emit_activity(ActivityEvent::PlayerJoinedServer {
+                uid,
+                display_name: display_name.clone(),
+                online_players,
+                at_unix: now_secs,
+            });
         }
 
         self.game_manager
@@ -1206,10 +1238,11 @@ impl LobbyManager {
         reason: PlayerRemovedReason,
         now_secs: i64,
     ) -> Result<(Vec<TargetedNotification>, Vec<i64>), ServerError> {
-        let disconnect_tx = self
-            .online_players
-            .remove(&uid)
-            .and_then(|r| r.disconnect_tx);
+        let before = self.capture_session_state();
+        let removed_record = self.online_players.remove(&uid);
+        let disconnect_tx = removed_record
+            .as_ref()
+            .and_then(|r| r.disconnect_tx.clone());
         self.pending_preferences.remove(&uid);
 
         let gids: Vec<i64> = self
@@ -1236,6 +1269,15 @@ impl LobbyManager {
 
         self.refresh_player_sessions();
         self.deliver_to_peers(&notifications, None);
+        self.emit_session_diff(&before, now_secs);
+        if let Some(rec) = removed_record {
+            self.emit_activity(ActivityEvent::PlayerLeftServer {
+                uid,
+                display_name: rec.info.display_name,
+                online_players: self.online_count(),
+                at_unix: now_secs,
+            });
+        }
         if let Some(tx) = disconnect_tx {
             let _ = tx.send(true);
         }
@@ -1247,6 +1289,114 @@ impl LobbyManager {
             let _ = self.moderation_history.pop_front();
         }
         self.moderation_history.push_back(event.clone());
-        let _ = self.moderation_tx.send(event);
+        let _ = self.moderation_tx.send(event.clone());
+        self.emit_activity(ActivityEvent::Moderation(event));
     }
+
+    fn emit_activity(&self, event: ActivityEvent) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_activity(event);
+        }
+    }
+
+    fn capture_session_state(&self) -> BTreeMap<i64, SessionDiffEntry> {
+        self.game_manager
+            .games()
+            .map(|g| {
+                (
+                    g.gid,
+                    SessionDiffEntry {
+                        name: g.params.game_name.clone(),
+                        is_public: g.is_public(),
+                        host_uid: g.host_uid,
+                        players: g.players.keys().copied().collect(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn emit_session_diff(&self, before: &BTreeMap<i64, SessionDiffEntry>, now_secs: i64) {
+        if self.telemetry.is_none() {
+            return;
+        }
+        let after = self.capture_session_state();
+
+        for (&gid, curr) in &after {
+            let Some(prev) = before.get(&gid) else {
+                self.emit_activity(ActivityEvent::SessionCreated {
+                    gid,
+                    name: curr.name.clone(),
+                    is_public: curr.is_public,
+                    host_uid: curr.host_uid,
+                    host_name: self.resolve_display_name(curr.host_uid),
+                    at_unix: now_secs,
+                });
+                for &uid in &curr.players {
+                    self.emit_activity(ActivityEvent::PlayerJoinedSession {
+                        uid,
+                        display_name: self.resolve_display_name(uid),
+                        session_gid: gid,
+                        session_players: curr.players.len(),
+                        at_unix: now_secs,
+                    });
+                }
+                continue;
+            };
+
+            for &uid in curr.players.difference(&prev.players) {
+                self.emit_activity(ActivityEvent::PlayerJoinedSession {
+                    uid,
+                    display_name: self.resolve_display_name(uid),
+                    session_gid: gid,
+                    session_players: curr.players.len(),
+                    at_unix: now_secs,
+                });
+            }
+            for &uid in prev.players.difference(&curr.players) {
+                self.emit_activity(ActivityEvent::PlayerLeftSession {
+                    uid,
+                    display_name: self.resolve_display_name(uid),
+                    session_gid: gid,
+                    remaining_players: curr.players.len(),
+                    at_unix: now_secs,
+                });
+            }
+            if curr.host_uid != prev.host_uid {
+                self.emit_activity(ActivityEvent::HostMigrated {
+                    gid,
+                    old_host_uid: prev.host_uid,
+                    new_host_uid: curr.host_uid,
+                    new_host_name: self.resolve_display_name(curr.host_uid),
+                    at_unix: now_secs,
+                });
+            }
+        }
+
+        for (&gid, prev) in before {
+            if !after.contains_key(&gid) {
+                for &uid in &prev.players {
+                    self.emit_activity(ActivityEvent::PlayerLeftSession {
+                        uid,
+                        display_name: self.resolve_display_name(uid),
+                        session_gid: gid,
+                        remaining_players: 0,
+                        at_unix: now_secs,
+                    });
+                }
+                self.emit_activity(ActivityEvent::SessionRemoved {
+                    gid,
+                    name: prev.name.clone(),
+                    at_unix: now_secs,
+                });
+            }
+        }
+    }
+}
+
+struct SessionDiffEntry {
+    name: String,
+    is_public: bool,
+    host_uid: i64,
+    players: BTreeSet<i64>,
 }

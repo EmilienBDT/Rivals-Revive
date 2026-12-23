@@ -26,6 +26,7 @@ pub use identity::{
     IROH_KEY_CONTEXT, IROH_KEY_FILENAME, endpoint_addr_from_info, format_endpoint_id,
     generate_secret_key, load_or_generate_secret_key, parse_endpoint_id,
 };
+pub use iroh::EndpointAddr;
 pub use latency::{
     BatchPingConfig, DEFAULT_BATCH_CONCURRENCY, DEFAULT_PING_INTERVAL, DEFAULT_PING_TIMEOUT,
     HostPingConfig, HostPingMonitor, PingSample, PingStatus, ServerPingResult,

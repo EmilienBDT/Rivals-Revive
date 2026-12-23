@@ -25,6 +25,9 @@ const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// for each periodic Worker heartbeat.
 pub type StatsProvider = Arc<dyn Fn() -> (u16, u16) + Send + Sync>;
 
+/// Callback reporting whether the most recent Worker heartbeat succeeded (`true`) or failed (`false`).
+pub type HealthCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// Operating mode determining which Worker endpoint receives heartbeats.
 #[derive(Clone)]
 pub enum WorkerSyncMode {
@@ -413,6 +416,25 @@ pub fn spawn_heartbeat_loop_with_stats(
     endpoint: IrohEndpointInfo,
     interval: Duration,
     stats: StatsProvider,
+    shutdown: ShutdownToken,
+) -> JoinHandle<()> {
+    spawn_heartbeat_loop_with_health(
+        client, handle, mode, endpoint, interval, stats, None, shutdown,
+    )
+}
+
+/// Spawns the `1-minute` heartbeat renewal loop reading live `(players, sessions)`
+/// counts from `stats`, reporting success/failure via `on_health`, and deregistering on shutdown.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn spawn_heartbeat_loop_with_health(
+    client: WorkerSyncClient,
+    handle: WorkerRegistrationHandle,
+    mode: WorkerSyncMode,
+    endpoint: IrohEndpointInfo,
+    interval: Duration,
+    stats: StatsProvider,
+    on_health: Option<HealthCallback>,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -427,11 +449,21 @@ pub fn spawn_heartbeat_loop_with_stats(
                 () = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
                     let (current_players, active_sessions) = stats();
-                    if let Err(err) = client
+                    match client
                         .send_heartbeat(&handle, &mode, &endpoint, current_players, active_sessions)
                         .await
                     {
-                        tracing::warn!(error = %err, "worker heartbeat failed");
+                        Ok(_) => {
+                            if let Some(cb) = &on_health {
+                                cb(true);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(cb) = &on_health {
+                                cb(false);
+                            }
+                            tracing::warn!(error = %err, "worker heartbeat failed");
+                        }
                     }
                 }
             }

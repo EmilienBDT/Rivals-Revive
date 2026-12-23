@@ -13,6 +13,7 @@ pub mod lobby;
 pub mod moderation;
 pub mod ports;
 pub mod runtime;
+pub mod telemetry;
 pub mod worker_sync;
 
 pub use cli::{CliAction, HEADLESS_USAGE, HeadlessCliArgs};
@@ -32,9 +33,14 @@ pub use ports::{
     parse_linux_ss_blocker, parse_windows_netstat_pid, parse_windows_tasklist_name,
 };
 pub use runtime::{GameServerConfig, GameServerHandle};
+pub use telemetry::{
+    ActivityEvent, DEFAULT_ACTIVITY_CAPACITY, DEFAULT_CONSOLE_CAPACITY, ServerStatusBadge,
+    ServerTelemetry, ServerTelemetrySnapshot, format_uptime,
+};
 pub use worker_sync::{
-    StatsProvider, WorkerHeartbeatConfig, WorkerRegistrationHandle, WorkerSyncClient,
-    WorkerSyncMode, spawn_heartbeat_loop, spawn_heartbeat_loop_with_stats,
+    HealthCallback, StatsProvider, WorkerHeartbeatConfig, WorkerRegistrationHandle,
+    WorkerSyncClient, WorkerSyncMode, spawn_heartbeat_loop, spawn_heartbeat_loop_with_health,
+    spawn_heartbeat_loop_with_stats,
 };
 
 /// Returns a short identity banner describing this server build.

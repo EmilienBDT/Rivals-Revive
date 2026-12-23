@@ -212,6 +212,7 @@ impl HeadlessCliArgs {
             wait_for_iroh_online: self.relay_only,
             check_ports_before_bind: true,
             host_gameplay_udp: None,
+            ..GameServerConfig::default()
         })
     }
 

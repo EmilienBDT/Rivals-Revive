@@ -12,10 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rr_api_types::{
     DEFAULT_MAX_PLAYERS, IrohEndpointInfo, validate_max_players, validate_server_name,
 };
-use rr_core::AppPaths;
+use rr_core::{AppPaths, LogBuffer};
 use rr_network::{
-    HostConnectionDemux, HostDemuxConfig, IrohNode, IrohNodeConfig, PeerMeshRouter,
-    load_or_generate_secret_key,
+    HostConnectionDemux, HostDemuxConfig, HostPingConfig, HostPingMonitor, IrohNode,
+    IrohNodeConfig, PeerMeshRouter, load_or_generate_secret_key, probe_endpoint_addr,
 };
 use rr_protocol::blaze::{BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, RedirectorConfig};
 use rr_protocol::bytevault::{is_http_prefix, serve_bytevault_tls_connection};
@@ -36,9 +36,10 @@ use crate::moderation::{
     BanRecord, IROH_CLOSE_CODE_BANNED, IROH_CLOSE_CODE_KICKED, ModerationActionResult,
 };
 use crate::ports::{BoundServerAddrs, ServerPorts, check_ports_available};
+use crate::telemetry::{ActivityEvent, ServerTelemetry, ServerTelemetrySnapshot};
 use crate::worker_sync::{
-    StatsProvider, WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode,
-    spawn_heartbeat_loop_with_stats,
+    HealthCallback, StatsProvider, WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode,
+    spawn_heartbeat_loop_with_health,
 };
 
 #[derive(Debug, Default)]
@@ -84,6 +85,12 @@ pub struct GameServerConfig {
     pub check_ports_before_bind: bool,
     /// Optional local host gameplay `UDP 3659` target for `PeerMeshRouter`.
     pub host_gameplay_udp: Option<SocketAddr>,
+    /// Periodic self-ping cadence and timeout (`60s` default, supports manual refresh).
+    pub ping_config: HostPingConfig,
+    /// When `true`, binds a lightweight probe `iroh` node and runs periodic self-pings.
+    pub enable_self_ping: bool,
+    /// Optional external [`LogBuffer`] shared with the desktop UI console.
+    pub console_buffer: Option<LogBuffer>,
 }
 
 impl Default for GameServerConfig {
@@ -99,6 +106,9 @@ impl Default for GameServerConfig {
             wait_for_iroh_online: false,
             check_ports_before_bind: true,
             host_gameplay_udp: None,
+            ping_config: HostPingConfig::default(),
+            enable_self_ping: true,
+            console_buffer: None,
         }
     }
 }
@@ -118,6 +128,9 @@ impl GameServerConfig {
             wait_for_iroh_online: false,
             check_ports_before_bind: false,
             host_gameplay_udp: None,
+            ping_config: HostPingConfig::default(),
+            enable_self_ping: false,
+            console_buffer: None,
         }
     }
 }
@@ -130,6 +143,10 @@ pub struct GameServerHandle {
     mesh: Arc<PeerMeshRouter>,
     lobby: Arc<Mutex<LobbyManager>>,
     counters: Arc<LiveServerCounters>,
+    telemetry: Arc<ServerTelemetry>,
+    ping_monitor: Option<HostPingMonitor>,
+    ping_probe_node: Option<Arc<IrohNode>>,
+    ping_forward_task: Option<JoinHandle<()>>,
     shutdown_token: ShutdownToken,
     progress_tx: watch::Sender<LifecycleSnapshot>,
     listener_tasks: Vec<JoinHandle<()>>,
@@ -159,9 +176,6 @@ impl GameServerHandle {
         config: GameServerConfig,
         progress_tx: watch::Sender<LifecycleSnapshot>,
     ) -> Result<Self, ServerError> {
-        let emit = |phase, detail: &str| {
-            let _ = progress_tx.send(LifecycleSnapshot::new(phase, Some(detail.to_owned())));
-        };
         let fail = |err: ServerError| -> ServerError {
             let _ = progress_tx.send(LifecycleSnapshot::error(
                 err.user_summary(),
@@ -170,56 +184,37 @@ impl GameServerHandle {
             err
         };
 
-        emit(StartupPhase::CheckingPorts, "Checking local ports...");
-        if let Err(err) = preflight_checks(&config) {
-            return Err(fail(err));
-        }
-
-        emit(
-            StartupPhase::PreparingCert,
-            "Preparing local TLS certificate...",
-        );
-        let (paths, identity) = match prepare_identity(config.data_root.as_ref()) {
-            Ok(pair) => pair,
-            Err(err) => return Err(fail(err)),
-        };
-
-        emit(
-            StartupPhase::StartingIroh,
-            "Starting encrypted iroh tunnel...",
-        );
-        let iroh_node =
-            match start_iroh(&paths, config.iroh_config, config.wait_for_iroh_online).await {
-                Ok(node) => Arc::new(node),
+        let (paths, identity, ping_iroh_cfg, iroh_node) =
+            match prepare_startup_resources(&config, &progress_tx).await {
+                Ok(res) => res,
                 Err(err) => return Err(fail(err)),
             };
 
-        emit(
-            StartupPhase::BindingListeners,
-            "Binding protocol listeners...",
-        );
-        let bound_sockets = match bind_all_listeners(config.bind_ip, config.ports).await {
-            Ok(sockets) => sockets,
+        let (bound_sockets, core_cfg, telemetry, lobby) = match bind_and_init_lobby(
+            config.bind_ip,
+            config.ports,
+            config.max_players,
+            config.ping_config.interval.as_secs(),
+            config.console_buffer.clone(),
+            &paths,
+            &progress_tx,
+        )
+        .await
+        {
+            Ok(parts) => parts,
             Err(err) => {
                 iroh_node.endpoint().close().await;
                 return Err(fail(err));
             }
         };
         let bound_addrs = bound_sockets.addrs;
-        let core_cfg = build_core_config(&bound_addrs);
-
-        let lobby = match init_lobby(config.max_players, &core_cfg, &paths) {
-            Ok(mgr) => Arc::new(Mutex::new(mgr)),
-            Err(err) => {
-                iroh_node.endpoint().close().await;
-                return Err(fail(err));
-            }
-        };
 
         let counters = Arc::new(LiveServerCounters::default());
         let shutdown_token = ShutdownToken::new();
         let mesh = Arc::new(PeerMeshRouter::new());
         let demux_handles = Arc::new(Mutex::new(Vec::new()));
+        let server_name = config.server_name;
+        let max_players = config.max_players;
 
         let listener_tasks = spawn_protocol_tasks(
             bound_sockets,
@@ -238,6 +233,7 @@ impl GameServerHandle {
             config.worker_sync,
             iroh_node.endpoint_info(),
             &counters,
+            &telemetry,
             &shutdown_token,
             &progress_tx,
         )
@@ -250,13 +246,27 @@ impl GameServerHandle {
             }
         };
 
-        emit(StartupPhase::Running, "Server is online and ready.");
+        let (ping_monitor, ping_probe_node, ping_forward_task) = start_ping_and_mark_running(
+            config.enable_self_ping,
+            ping_iroh_cfg,
+            iroh_node.endpoint_addr(),
+            config.ping_config,
+            &telemetry,
+            &progress_tx,
+            server_name,
+            max_players,
+        )
+        .await;
         Ok(Self {
             bound_addrs,
             iroh_node,
             mesh,
             lobby,
             counters,
+            telemetry,
+            ping_monitor,
+            ping_probe_node,
+            ping_forward_task,
             shutdown_token,
             progress_tx,
             listener_tasks,
@@ -400,14 +410,56 @@ impl GameServerHandle {
         self.lobby.lock().await.list_bans()
     }
 
-    /// Gracefully stops all listeners, migration timer, active `iroh` peer demuxers,
-    /// Worker heartbeats, and closes the `iroh` endpoint so zero sockets remain leaked.
+    /// Returns a cloned handle to the real-time [`ServerTelemetry`] hub.
+    #[must_use]
+    pub fn telemetry(&self) -> Arc<ServerTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Captures a complete telemetry snapshot combining status, uptime, ping, and sessions.
+    pub async fn telemetry_snapshot(&self) -> ServerTelemetrySnapshot {
+        let lobby_snap = self.lobby.lock().await.snapshot();
+        self.telemetry.snapshot(&lobby_snap)
+    }
+
+    /// Triggers an immediate non-blocking latency self-ping and resets the `1-minute` timer.
+    /// Returns `true` when self-ping monitoring is enabled.
+    #[must_use]
+    pub fn trigger_ping_refresh(&self) -> bool {
+        if let Some(monitor) = &self.ping_monitor {
+            monitor.trigger_refresh();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the configured self-ping interval (`60s` by default).
+    #[must_use]
+    pub fn ping_interval(&self) -> Duration {
+        Duration::from_secs(self.telemetry.ping_interval_secs())
+    }
+
+    /// Gracefully stops all listeners, self-ping monitor, migration timer, active `iroh`
+    /// peer demuxers, Worker heartbeats, and closes the `iroh` endpoint so zero sockets remain leaked.
     pub async fn shutdown(self) {
+        let uptime_secs = self.telemetry.uptime_secs();
         let _ = self.progress_tx.send(LifecycleSnapshot::new(
             StartupPhase::Stopping,
             Some("Shutting down server...".to_owned()),
         ));
         self.shutdown_token.cancel();
+
+        if let Some(monitor) = self.ping_monitor {
+            monitor.shutdown().await;
+        }
+        if let Some(task) = self.ping_forward_task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(probe_node) = self.ping_probe_node {
+            probe_node.endpoint().close().await;
+        }
 
         for task in self.listener_tasks {
             task.abort();
@@ -427,10 +479,16 @@ impl GameServerHandle {
         }
 
         self.iroh_node.endpoint().close().await;
+        self.telemetry.mark_stopped();
         let _ = self.progress_tx.send(LifecycleSnapshot::new(
             StartupPhase::Stopped,
             Some("Server stopped.".to_owned()),
         ));
+        self.telemetry
+            .record_activity(ActivityEvent::ServerStopped {
+                uptime_secs,
+                at_unix: now_unix_secs(),
+            });
     }
 }
 
@@ -454,19 +512,142 @@ fn build_core_config(addrs: &BoundServerAddrs) -> BlazeCoreConfig {
     }
 }
 
+async fn bind_and_init_lobby(
+    bind_ip: Ipv4Addr,
+    ports: ServerPorts,
+    max_players: u16,
+    ping_interval_secs: u64,
+    console_buffer: Option<LogBuffer>,
+    paths: &AppPaths,
+    progress_tx: &watch::Sender<LifecycleSnapshot>,
+) -> Result<
+    (
+        BoundSockets,
+        BlazeCoreConfig,
+        Arc<ServerTelemetry>,
+        Arc<Mutex<LobbyManager>>,
+    ),
+    ServerError,
+> {
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::BindingListeners,
+        Some("Binding protocol listeners...".to_owned()),
+    ));
+    let bound_sockets = bind_all_listeners(bind_ip, ports).await?;
+    let core_cfg = build_core_config(&bound_sockets.addrs);
+    let telemetry = Arc::new(ServerTelemetry::new(
+        progress_tx.subscribe(),
+        ping_interval_secs,
+        console_buffer,
+    ));
+    let lobby = Arc::new(Mutex::new(init_lobby(
+        max_players,
+        &core_cfg,
+        paths,
+        &telemetry,
+    )?));
+    Ok((bound_sockets, core_cfg, telemetry, lobby))
+}
+
 fn init_lobby(
     server_max_players: u16,
     core_cfg: &BlazeCoreConfig,
     paths: &AppPaths,
+    telemetry: &Arc<ServerTelemetry>,
 ) -> Result<LobbyManager, ServerError> {
-    LobbyManager::with_app_paths(
+    let mut mgr = LobbyManager::with_app_paths(
         LobbyConfig {
             server_max_players,
             blaze_core: core_cfg.clone(),
             game_manager: GameManagerConfig::default(),
         },
         paths,
-    )
+    )?;
+    mgr.set_telemetry(Arc::clone(telemetry));
+    Ok(mgr)
+}
+
+fn build_probe_iroh_config(server_cfg: &IrohNodeConfig) -> IrohNodeConfig {
+    if server_cfg.local_loopback_only {
+        IrohNodeConfig::local_loopback()
+    } else if server_cfg.relay_only {
+        IrohNodeConfig {
+            relay_setting: server_cfg.relay_setting.clone(),
+            ..IrohNodeConfig::relay_only()
+        }
+    } else {
+        IrohNodeConfig {
+            relay_setting: server_cfg.relay_setting.clone(),
+            ..IrohNodeConfig::default()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_ping_and_mark_running(
+    enable_self_ping: bool,
+    probe_cfg: IrohNodeConfig,
+    target_addr: rr_network::EndpointAddr,
+    ping_config: HostPingConfig,
+    telemetry: &Arc<ServerTelemetry>,
+    progress_tx: &watch::Sender<LifecycleSnapshot>,
+    server_name: String,
+    max_players: u16,
+) -> (
+    Option<HostPingMonitor>,
+    Option<Arc<IrohNode>>,
+    Option<JoinHandle<()>>,
+) {
+    let ping_handles = if enable_self_ping {
+        start_self_ping_monitor(probe_cfg, target_addr, ping_config, Arc::clone(telemetry)).await
+    } else {
+        (None, None, None)
+    };
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::Running,
+        Some("Server is online and ready.".to_owned()),
+    ));
+    telemetry.mark_running();
+    telemetry.record_activity(ActivityEvent::ServerStarted {
+        server_name,
+        max_players,
+        at_unix: now_unix_secs(),
+    });
+    ping_handles
+}
+
+async fn start_self_ping_monitor(
+    probe_cfg: IrohNodeConfig,
+    target_addr: rr_network::EndpointAddr,
+    ping_config: HostPingConfig,
+    telemetry: Arc<ServerTelemetry>,
+) -> (
+    Option<HostPingMonitor>,
+    Option<Arc<IrohNode>>,
+    Option<JoinHandle<()>>,
+) {
+    let probe_node = match IrohNode::bind(probe_cfg).await {
+        Ok(node) => Arc::new(node),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to bind self-ping probe node");
+            return (None, None, None);
+        }
+    };
+    let probe_ref = Arc::clone(&probe_node);
+    let monitor = HostPingMonitor::start_with_probe(ping_config, move |timeout| {
+        let node = Arc::clone(&probe_ref);
+        let addr = target_addr.clone();
+        async move { probe_endpoint_addr(&node, addr, timeout).await }
+    });
+    let mut rx = monitor.subscribe();
+    let forward = tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            if let Some(sample) = rx.borrow().clone() {
+                telemetry.record_ping(sample);
+            }
+        }
+    });
+    (Some(monitor), Some(probe_node), Some(forward))
 }
 
 async fn abort_startup(shutdown: &ShutdownToken, tasks: Vec<JoinHandle<()>>, iroh_node: &IrohNode) {
@@ -476,6 +657,38 @@ async fn abort_startup(shutdown: &ShutdownToken, tasks: Vec<JoinHandle<()>>, iro
         let _ = task.await;
     }
     iroh_node.endpoint().close().await;
+}
+
+async fn prepare_startup_resources(
+    config: &GameServerConfig,
+    progress_tx: &watch::Sender<LifecycleSnapshot>,
+) -> Result<(AppPaths, Arc<ServerIdentity>, IrohNodeConfig, Arc<IrohNode>), ServerError> {
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::CheckingPorts,
+        Some("Checking local ports...".to_owned()),
+    ));
+    preflight_checks(config)?;
+
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::PreparingCert,
+        Some("Preparing local TLS certificate...".to_owned()),
+    ));
+    let (paths, identity) = prepare_identity(config.data_root.as_ref())?;
+
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::StartingIroh,
+        Some("Starting encrypted iroh tunnel...".to_owned()),
+    ));
+    let ping_iroh_cfg = build_probe_iroh_config(&config.iroh_config);
+    let iroh_node = Arc::new(
+        start_iroh(
+            &paths,
+            config.iroh_config.clone(),
+            config.wait_for_iroh_online,
+        )
+        .await?,
+    );
+    Ok((paths, identity, ping_iroh_cfg, iroh_node))
 }
 
 fn preflight_checks(config: &GameServerConfig) -> Result<(), ServerError> {
@@ -604,6 +817,7 @@ async fn start_optional_worker_sync(
     worker_sync: Option<WorkerHeartbeatConfig>,
     endpoint: IrohEndpointInfo,
     counters: &Arc<LiveServerCounters>,
+    telemetry: &Arc<ServerTelemetry>,
     shutdown: &ShutdownToken,
     progress_tx: &watch::Sender<LifecycleSnapshot>,
 ) -> Result<Option<JoinHandle<()>>, ServerError> {
@@ -616,15 +830,24 @@ async fn start_optional_worker_sync(
     ));
     let c = Arc::clone(counters);
     let stats_provider: StatsProvider = Arc::new(move || c.load());
-    start_worker_sync(worker_cfg, endpoint, stats_provider, shutdown.clone())
-        .await
-        .map(Some)
+    let t = Arc::clone(telemetry);
+    let on_health: HealthCallback = Arc::new(move |healthy| t.set_worker_degraded(!healthy));
+    start_worker_sync(
+        worker_cfg,
+        endpoint,
+        stats_provider,
+        Some(on_health),
+        shutdown.clone(),
+    )
+    .await
+    .map(Some)
 }
 
 async fn start_worker_sync(
     cfg: WorkerHeartbeatConfig,
     endpoint: IrohEndpointInfo,
     stats: StatsProvider,
+    on_health: Option<HealthCallback>,
     shutdown: ShutdownToken,
 ) -> Result<JoinHandle<()>, ServerError> {
     let client = WorkerSyncClient::new(cfg.worker_base_url)?;
@@ -634,13 +857,14 @@ async fn start_worker_sync(
         official = handle.is_official,
         "registered server with Worker directory"
     );
-    Ok(spawn_heartbeat_loop_with_stats(
+    Ok(spawn_heartbeat_loop_with_health(
         client,
         handle,
         cfg.mode,
         endpoint,
         cfg.heartbeat_interval,
         stats,
+        on_health,
         shutdown,
     ))
 }
