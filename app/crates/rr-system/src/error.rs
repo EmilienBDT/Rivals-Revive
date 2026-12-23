@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Error returned by Windows/OS integration utilities (`hosts`, firewall, DNS).
+/// Error returned by Windows/OS integration utilities (`hosts`, firewall, DNS,
+/// process snapshots, and career save backups).
 #[derive(Debug, Error)]
 pub enum SystemError {
     /// Operation requires administrator privileges.
@@ -34,6 +35,18 @@ pub enum SystemError {
     /// Windows Defender Firewall COM automation failed.
     #[error("Windows Defender Firewall COM error: {0}")]
     FirewallCom(String),
+    /// Enumerating running OS processes failed.
+    #[error("process snapshot failed: {0}")]
+    ProcessSnapshot(String),
+    /// Backing up career save files failed.
+    #[error("career save backup I/O error at {path}: {source}")]
+    SaveBackupIo {
+        /// Target path involved in the save backup.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Feature is unavailable on the current operating system.
     #[error("unsupported platform: {0}")]
     UnsupportedPlatform(String),
@@ -54,6 +67,7 @@ impl SystemError {
                 | Self::HostsIo { .. }
                 | Self::HostsVerificationFailed(_)
                 | Self::DnsFlushFailed(_)
+                | Self::SaveBackupIo { .. }
         )
     }
 
@@ -66,6 +80,7 @@ impl SystemError {
             ),
             Self::InvalidHostEntry(msg)
             | Self::HostsVerificationFailed(msg)
+            | Self::ProcessSnapshot(msg)
             | Self::UnsupportedPlatform(msg)
             | Self::Internal(msg) => msg.clone(),
             Self::HostsIo { path, source } => {
@@ -77,6 +92,9 @@ impl SystemError {
                 } else {
                     format!("Could not update '{}': {source}.", path.display())
                 }
+            }
+            Self::SaveBackupIo { path, source } => {
+                format!("Could not back up saves at '{}': {source}.", path.display())
             }
             Self::DnsFlushFailed(msg) => format!("Failed to flush DNS cache: {msg}"),
             Self::FirewallCom(msg) => format!("Windows Defender Firewall error: {msg}"),

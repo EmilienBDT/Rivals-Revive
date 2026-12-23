@@ -2669,6 +2669,7 @@ name = "rr-system"
 version = "0.1.0"
 dependencies = [
  "rr-core",
+ "rr-protocol",
  "thiserror 2.0.21",
  "tracing",
  "windows",
