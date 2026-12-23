@@ -1,1 +1,1 @@
-*Projet under construction... Please come later*
+*Project under construction... Please come later*
