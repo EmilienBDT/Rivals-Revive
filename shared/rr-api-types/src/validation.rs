@@ -8,14 +8,15 @@ pub const MIN_SERVER_NAME_LEN: usize = 3;
 /// Maximum trimmed server name length in characters.
 pub const MAX_SERVER_NAME_LEN: usize = 48;
 
-/// Minimum allowed player capacity per server.
-pub const MIN_MAX_PLAYERS: u8 = 1;
+/// Default maximum server player capacity (`0` = unlimited across sessions).
+pub const DEFAULT_MAX_PLAYERS: u16 = 0;
 
-/// Default player capacity (host included) matching native `AllDrive` sessions.
-pub const DEFAULT_MAX_PLAYERS: u8 = 6;
+/// Strict maximum number of players allowed inside a single `AllDrive` session.
+pub const SESSION_MAX_PLAYERS: u16 = 6;
 
-/// Upper configurable player capacity limit (subject to in-game spike verification).
-pub const MAX_MAX_PLAYERS: u8 = 12;
+/// Upper bound on configurable total server players matching the `u16` transport ceiling
+/// (`0` = unlimited; `1..=65_535` = finite cap).
+pub const MAX_CONFIGURABLE_SERVER_PLAYERS: u16 = u16::MAX;
 
 /// Minimum private server password length in characters.
 pub const MIN_PASSWORD_LEN: usize = 4;
@@ -49,15 +50,26 @@ pub fn validate_server_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Validates a server's maximum player capacity (`1..=12`).
+/// Validates a server's maximum player capacity (`0` = unlimited, or `1..=65_535`).
+///
+/// The `u16` type natively enforces the transport peer-slot ceiling.
 ///
 /// # Errors
-/// Returns [`ValidationError::InvalidMaxPlayers`] if `max_players` is outside `1..=12`.
-pub fn validate_max_players(max_players: u8) -> Result<(), ValidationError> {
-    if !(MIN_MAX_PLAYERS..=MAX_MAX_PLAYERS).contains(&max_players) {
-        return Err(ValidationError::InvalidMaxPlayers { value: max_players });
-    }
+/// Returns [`ValidationError::InvalidMaxPlayers`] only if future bounds tighten.
+pub const fn validate_max_players(_max_players: u16) -> Result<(), ValidationError> {
     Ok(())
+}
+
+/// Returns `true` when the server has a finite cap (`max_players > 0`) and has reached it.
+#[must_use]
+pub const fn is_server_full(current_players: u16, max_players: u16) -> bool {
+    max_players > 0 && current_players >= max_players
+}
+
+/// Returns `true` when `current_players` exceeds a finite server cap (`max_players > 0`).
+#[must_use]
+pub const fn exceeds_server_max(current_players: u16, max_players: u16) -> bool {
+    max_players > 0 && current_players > max_players
 }
 
 /// Validates a private server password (`4..=128` chars, not blank, no control chars).

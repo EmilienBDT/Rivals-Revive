@@ -24,8 +24,8 @@ fn relay_endpoint(seed: char, relay_only: bool) -> IrohEndpointInfo {
 fn official_hb(
     id: &str,
     name: &str,
-    current_players: u8,
-    max_players: u8,
+    current_players: u16,
+    max_players: u16,
     relay_only: bool,
 ) -> OfficialHeartbeatRequest {
     OfficialHeartbeatRequest {
@@ -69,6 +69,13 @@ fn official_registry_upsert_capacity_full_promotion_and_relay_only_guard() -> Te
     assert_eq!(rec.status, ServerStatus::Full);
     assert_eq!(rec.expires_at_unix, now + DEFAULT_OFFICIAL_TTL_SECS);
     assert_eq!(state.len(), 1);
+
+    // Unlimited official server (max_players = 0) accepts > 6 players and stays Online.
+    let unlimited =
+        state.upsert_heartbeat(official_hb("off_eu_main", "Official EU", 24, 0, true), now)?;
+    assert_eq!(unlimited.status, ServerStatus::Online);
+    assert_eq!(unlimited.current_players, 24);
+    assert_eq!(unlimited.max_players, 0);
 
     // Enforces MAX_OFFICIAL_SERVERS upper bound.
     for idx in 1..MAX_OFFICIAL_SERVERS {

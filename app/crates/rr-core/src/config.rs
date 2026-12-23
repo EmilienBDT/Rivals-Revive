@@ -107,8 +107,8 @@ pub struct HostConfig {
     pub server_name: String,
     /// Public or private server visibility.
     pub visibility: ServerVisibility,
-    /// Maximum players allowed (default `6`, up to `12`).
-    pub max_players: u8,
+    /// Maximum total server players (`0` = unlimited; each `AllDrive` session caps at `6`).
+    pub max_players: u16,
 }
 
 impl Default for HostConfig {

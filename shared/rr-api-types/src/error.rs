@@ -68,10 +68,10 @@ impl ApiError {
 pub enum ValidationError {
     /// Server name is too short, too long, or contains non-printable/non-ASCII characters.
     InvalidServerName,
-    /// Requested `max_players` falls outside `1..=12`.
+    /// Requested `max_players` falls outside `0..=65_535`.
     InvalidMaxPlayers {
         /// The rejected capacity value.
-        value: u8,
+        value: u16,
     },
     /// Password is too short, too long, blank, or contains control characters.
     InvalidPassword,
@@ -90,9 +90,9 @@ pub enum ValidationError {
     /// Current player count exceeds the declared maximum capacity.
     CurrentPlayersExceedsMax {
         /// Reported online player count.
-        current: u8,
+        current: u16,
         /// Declared maximum capacity.
-        max: u8,
+        max: u16,
     },
     /// Protocol version does not match [`crate::PROTOCOL_VERSION`].
     UnsupportedProtocolVersion {
@@ -111,7 +111,11 @@ impl fmt::Display for ValidationError {
                 "server name must be 3..=48 printable ASCII characters after trimming"
             ),
             Self::InvalidMaxPlayers { value } => {
-                write!(f, "max_players ({value}) must be between 1 and 12")
+                write!(
+                    f,
+                    "max_players ({value}) must be 0 (unlimited) or between 1 and {}",
+                    crate::MAX_CONFIGURABLE_SERVER_PLAYERS
+                )
             }
             Self::InvalidPassword => write!(
                 f,

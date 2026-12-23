@@ -39,7 +39,7 @@ fn sample_endpoint(seed: char) -> IrohEndpointInfo {
     }
 }
 
-fn make_public_req(name: &str, max_players: u8, seed: char) -> RegisterServerRequest {
+fn make_public_req(name: &str, max_players: u16, seed: char) -> RegisterServerRequest {
     RegisterServerRequest {
         name: name.to_owned(),
         visibility: ServerVisibility::Public,
@@ -53,7 +53,7 @@ fn make_public_req(name: &str, max_players: u8, seed: char) -> RegisterServerReq
 fn make_private_req(
     name: &str,
     password: &str,
-    max_players: u8,
+    max_players: u16,
     seed: char,
 ) -> RegisterServerRequest {
     RegisterServerRequest {
@@ -139,11 +139,28 @@ fn public_server_register_list_heartbeat_conflict_and_deregister() -> TestResult
     assert_eq!(empty.servers, []);
 
     let reused = block_on_ready(svc.register_server(
-        make_public_req("AllDrive EU", 8, 'd'),
+        make_public_req("AllDrive EU", 0, 'd'),
         "203.0.113.12",
         kv.now(),
     ))??;
     assert_ne!(reused.server_id, reg.server_id);
+
+    // Unlimited server (max_players = 0) accepts > 6 players while staying Online.
+    let reused_auth = format!("Bearer {}", reused.host_token);
+    block_on_ready(svc.heartbeat_server(
+        &reused.server_id,
+        Some(&reused_auth),
+        HeartbeatRequest {
+            current_players: 18,
+            status: ServerStatus::Online,
+            endpoint: None,
+        },
+        kv.now(),
+    ))??;
+    let list_unlimited = block_on_ready(svc.list_public_servers("198.51.100.1", kv.now()))??;
+    assert_eq!(list_unlimited.servers[0].current_players, 18);
+    assert_eq!(list_unlimited.servers[0].max_players, 0);
+    assert_eq!(list_unlimited.servers[0].status, ServerStatus::Online);
     Ok(())
 }
 

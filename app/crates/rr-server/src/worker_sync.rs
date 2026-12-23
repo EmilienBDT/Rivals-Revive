@@ -2,12 +2,14 @@
 //! registration, and best-effort deregistration on shutdown).
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use rr_api_types::{
     HeartbeatRequest, HeartbeatResponse, IrohEndpointInfo, PROTOCOL_VERSION, RegisterServerRequest,
     RegisterServerResponse, ServerStatus, ServerVisibility, WORKER_HEARTBEAT_INTERVAL_SECS,
+    is_server_full,
 };
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -19,6 +21,10 @@ use crate::lifecycle::ShutdownToken;
 const PROTOCOL_HEADER: &str = "x-rivals-protocol-version";
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Lock-free callback supplying live `(online_players, active_sessions)` counts
+/// for each periodic Worker heartbeat.
+pub type StatsProvider = Arc<dyn Fn() -> (u16, u16) + Send + Sync>;
+
 /// Operating mode determining which Worker endpoint receives heartbeats.
 #[derive(Clone)]
 pub enum WorkerSyncMode {
@@ -28,8 +34,8 @@ pub enum WorkerSyncMode {
         server_id: String,
         /// Display name shown in the public listing.
         server_name: String,
-        /// Maximum player capacity (`1..=12`).
-        max_players: u8,
+        /// Maximum server player capacity (`0` = unlimited across sessions).
+        max_players: u16,
         /// Secret bearer token matching `OFFICIAL_HOST_TOKEN`.
         official_token: String,
     },
@@ -39,8 +45,8 @@ pub enum WorkerSyncMode {
         server_name: String,
         /// Public listing or password-protected private room.
         visibility: ServerVisibility,
-        /// Maximum player capacity (`1..=12`).
-        max_players: u8,
+        /// Maximum server player capacity (`0` = unlimited across sessions).
+        max_players: u16,
         /// Optional plaintext password sent solely over HTTPS for private rooms.
         password: Option<String>,
     },
@@ -125,8 +131,8 @@ impl fmt::Debug for WorkerRegistrationHandle {
 struct OfficialHeartbeatPayload<'a> {
     id: &'a str,
     name: &'a str,
-    current_players: u8,
-    max_players: u8,
+    current_players: u16,
+    max_players: u16,
     active_sessions: u16,
     status: ServerStatus,
     endpoint: &'a IrohEndpointInfo,
@@ -251,7 +257,7 @@ impl WorkerSyncClient {
         handle: &WorkerRegistrationHandle,
         mode: &WorkerSyncMode,
         endpoint: &IrohEndpointInfo,
-        current_players: u8,
+        current_players: u16,
         active_sessions: u16,
     ) -> Result<HeartbeatResponse, ServerError> {
         match mode {
@@ -261,26 +267,36 @@ impl WorkerSyncClient {
                 max_players,
                 official_token,
             } => {
+                let status = if is_server_full(current_players, *max_players) {
+                    ServerStatus::Full
+                } else {
+                    ServerStatus::Online
+                };
                 let payload = OfficialHeartbeatPayload {
                     id: server_id,
                     name: server_name,
                     current_players,
                     max_players: *max_players,
                     active_sessions,
-                    status: ServerStatus::Online,
+                    status,
                     endpoint,
                     protocol_version: PROTOCOL_VERSION,
                 };
                 self.post_official_heartbeat(official_token, &payload).await
             }
-            WorkerSyncMode::Community { .. } => {
+            WorkerSyncMode::Community { max_players, .. } => {
                 let url = format!(
                     "{}/api/v1/servers/{}/heartbeat",
                     self.base_url, handle.server_id
                 );
+                let status = if is_server_full(current_players, *max_players) {
+                    ServerStatus::Full
+                } else {
+                    ServerStatus::Online
+                };
                 let payload = HeartbeatRequest {
                     current_players,
-                    status: ServerStatus::Online,
+                    status,
                     endpoint: Some(endpoint.clone()),
                 };
                 let auth = format!("Bearer {}", handle.bearer_token);
@@ -366,7 +382,7 @@ impl WorkerSyncClient {
     }
 }
 
-/// Spawns the `1-minute` heartbeat renewal loop and deregisters on shutdown.
+/// Spawns the `1-minute` heartbeat renewal loop with zeroed counters and deregisters on shutdown.
 #[must_use]
 pub fn spawn_heartbeat_loop(
     client: WorkerSyncClient,
@@ -374,6 +390,29 @@ pub fn spawn_heartbeat_loop(
     mode: WorkerSyncMode,
     endpoint: IrohEndpointInfo,
     interval: Duration,
+    shutdown: ShutdownToken,
+) -> JoinHandle<()> {
+    spawn_heartbeat_loop_with_stats(
+        client,
+        handle,
+        mode,
+        endpoint,
+        interval,
+        Arc::new(|| (0, 0)),
+        shutdown,
+    )
+}
+
+/// Spawns the `1-minute` heartbeat renewal loop reading live `(players, sessions)`
+/// counts from `stats`, and deregisters cleanly on shutdown.
+#[must_use]
+pub fn spawn_heartbeat_loop_with_stats(
+    client: WorkerSyncClient,
+    handle: WorkerRegistrationHandle,
+    mode: WorkerSyncMode,
+    endpoint: IrohEndpointInfo,
+    interval: Duration,
+    stats: StatsProvider,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -387,7 +426,11 @@ pub fn spawn_heartbeat_loop(
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Err(err) = client.send_heartbeat(&handle, &mode, &endpoint, 0, 0).await {
+                    let (current_players, active_sessions) = stats();
+                    if let Err(err) = client
+                        .send_heartbeat(&handle, &mode, &endpoint, current_players, active_sessions)
+                        .await
+                    {
                         tracing::warn!(error = %err, "worker heartbeat failed");
                     }
                 }

@@ -201,9 +201,9 @@ async function runSuite(baseUrl) {
     body: {
       id: "off_e2e_main",
       name: "Official E2E EU",
-      current_players: 3,
-      max_players: 12,
-      active_sessions: 1,
+      current_players: 18,
+      max_players: 0,
+      active_sessions: 3,
       status: "online",
       endpoint: { endpoint_id: officialEp, relay_only: true, alpn: "rivals-revive/1" },
       protocol_version: 1,
@@ -271,6 +271,9 @@ async function runSuite(baseUrl) {
   assert.equal(unified.json.servers.length, 2);
   assert.equal(unified.json.servers[0].id, "off_e2e_main");
   assert.equal(unified.json.servers[0].official, true);
+  assert.equal(unified.json.servers[0].current_players, 18);
+  assert.equal(unified.json.servers[0].max_players, 0);
+  assert.equal(unified.json.servers[0].status, "online");
   assert.equal(unified.json.servers[0].endpoint.relay_only, true);
   assert.equal(unified.json.servers[1].id, pubReg.json.server_id);
   assert.equal(unified.json.servers[1].current_players, 2);

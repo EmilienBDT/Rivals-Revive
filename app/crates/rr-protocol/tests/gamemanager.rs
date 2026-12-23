@@ -15,8 +15,8 @@ use rr_protocol::gamemanager::{
     NOTIFY_ADMIN_LIST_CHANGE, NOTIFY_GAME_PLAYER_STATE_CHANGE, NOTIFY_GAME_REMOVED,
     NOTIFY_GAME_SETUP, NOTIFY_HOST_MIGRATION_FINISHED, NOTIFY_HOST_MIGRATION_START,
     NOTIFY_PLATFORM_HOST_INITIALIZED, NOTIFY_PLAYER_JOIN_COMPLETED, NOTIFY_PLAYER_JOINING,
-    NOTIFY_PLAYER_REMOVED, PlayerRemovedReason, PlayerState, REJOIN_GRACE_SECS, SlotType,
-    TargetedNotification,
+    NOTIFY_PLAYER_REMOVED, PlayerRemovedReason, PlayerState, REJOIN_GRACE_SECS,
+    SESSION_MAX_PLAYERS, SessionJoinPreference, SlotType, TargetedNotification,
 };
 use rr_protocol::tdf::{
     TdfField, TdfListItem, TdfValue, TdfWireType, decode_tdf, encode_tdf, find_field, tdf_tag,
@@ -307,9 +307,9 @@ fn create_game_and_reset_dedicated_server_private_session() {
 
 #[allow(clippy::too_many_lines)]
 #[test]
-fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
+fn join_2_to_6_players_clamps_above_six_and_spills_seventh_to_new_session() {
     let mut engine = GameManagerEngine::default();
-    for i in 1_i64..=9 {
+    for i in 1_i64..=7 {
         engine.register_player(
             i * 100,
             format!("P{i}"),
@@ -317,14 +317,22 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
         );
     }
 
-    // Player 1 creates an 8-slot public game via matchmaking and advances to InGame.
-    let host_mm = req_matchmaking(1, "P1", 8, test_addr(1), &[]).unwrap();
+    // Player 1 requests PMAX=12; server strictly clamps the session to SESSION_MAX_PLAYERS (6).
+    let host_mm = req_matchmaking(1, "P1", 12, test_addr(1), &[]).unwrap();
     let host_out = engine.handle_frame(100, &host_mm, 1_000).unwrap();
     let setup_fields = decode_tdf(&host_out.notifications[0].frame.payload).unwrap();
     let Some(TdfValue::Struct(game_struct)) = find_field(&setup_fields, tdf_tag(b"GAME")) else {
         panic!("missing GAME struct in NotifyGameSetup");
     };
     let gid = decode_int(game_struct, *b"GID ").unwrap();
+    assert_eq!(
+        engine.game(gid).unwrap().params.max_players,
+        SESSION_MAX_PLAYERS
+    );
+    assert_eq!(
+        engine.game(gid).unwrap().params.slot_capacities,
+        vec![6, 0, 0, 0]
+    );
     engine
         .handle_frame(
             100,
@@ -333,13 +341,13 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
         )
         .unwrap();
 
-    // Players 2..=8 join the same game.
-    for i in 2_i64..=8 {
+    // Players 2..=6 join the same session.
+    for i in 2_i64..=6 {
         let uid = i * 100;
         let mm = req_matchmaking(
             u16::try_from(i).unwrap(),
             &format!("P{i}"),
-            8,
+            12,
             test_addr(u8::try_from(i).unwrap()),
             &[],
         )
@@ -386,7 +394,6 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
             .position(|n| n.frame.command == NOTIFY_PLAYER_JOIN_COMPLETED)
             .unwrap();
         assert!(first_116 < first_30, "4/116 must strictly precede 4/30");
-        // Verify joiner's own notification order is also 4/116 -> 4/30.
         assert_eq!(
             for_recipient(&mesh_out.notifications, uid),
             vec![
@@ -396,13 +403,13 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
         );
     }
 
-    // Verify all 8 seats have distinct SID and CSID in 0..=7 and SLOT == PublicParticipant (0).
-    let last_mm_check = engine.game(gid).unwrap();
-    assert_eq!(last_mm_check.players.len(), 8);
-    let mut slots: Vec<usize> = last_mm_check.players.values().map(|p| p.slot).collect();
+    // Verify all 6 seats have distinct SID and CSID in 0..=5 and SLOT == PublicParticipant (0).
+    let full_session = engine.game(gid).unwrap();
+    assert_eq!(full_session.players.len(), SESSION_MAX_PLAYERS);
+    let mut slots: Vec<usize> = full_session.players.values().map(|p| p.slot).collect();
     slots.sort_unstable();
-    assert_eq!(slots, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-    for seated in last_mm_check.players.values() {
+    assert_eq!(slots, vec![0, 1, 2, 3, 4, 5]);
+    for seated in full_session.players.values() {
         assert_eq!(seated.state, PlayerState::ActiveConnected);
     }
 
@@ -411,29 +418,11 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
     check_engine.register_player(1, "H", test_addr(1));
     check_engine.register_player(2, "G", test_addr(2));
     let (_, gid_a, _) = check_engine
-        .start_matchmaking(
-            1,
-            rr_protocol::gamemanager::parse_start_matchmaking_request(
-                &req_matchmaking(1, "H", 8, test_addr(1), &[])
-                    .unwrap()
-                    .payload,
-            )
-            .unwrap(),
-            1_000,
-        )
+        .start_matchmaking(1, parsed_mm(1, "H", 6, test_addr(1), &[]).unwrap(), 1_000)
         .unwrap();
     check_engine.set_game_state(gid_a, GameState::InGame);
     let (_, _, join_notes) = check_engine
-        .start_matchmaking(
-            2,
-            rr_protocol::gamemanager::parse_start_matchmaking_request(
-                &req_matchmaking(2, "G", 8, test_addr(2), &[])
-                    .unwrap()
-                    .payload,
-            )
-            .unwrap(),
-            1_001,
-        )
+        .start_matchmaking(2, parsed_mm(2, "G", 6, test_addr(2), &[]).unwrap(), 1_001)
         .unwrap();
     let setup_note = join_notes
         .iter()
@@ -453,16 +442,88 @@ fn join_2_to_8_players_enforces_strict_order_and_distinct_slots() {
         Some(SlotType::PublicParticipant.as_i64())
     );
 
-    // A 9th player cannot enter the full 8-player session and creates a new session.
-    let p9_mm = req_matchmaking(9, "P9", 8, test_addr(9), &[]).unwrap();
-    let p9_out = engine.handle_frame(900, &p9_mm, 1_100).unwrap();
-    let (reas9, valu9) = extract_reas(&p9_out.notifications[0].frame.payload).unwrap();
-    assert_eq!(reas9, GAME_SETUP_REASON_MATCHMAKING);
+    // A 7th player cannot enter the full 6-player session and creates Session 2.
+    let p7_mm = req_matchmaking(7, "P7", 12, test_addr(7), &[]).unwrap();
+    let p7_out = engine.handle_frame(700, &p7_mm, 1_100).unwrap();
+    let (reas7, valu7) = extract_reas(&p7_out.notifications[0].frame.payload).unwrap();
+    assert_eq!(reas7, GAME_SETUP_REASON_MATCHMAKING);
     assert_eq!(
-        decode_int(&valu9, *b"RSLT"),
+        decode_int(&valu7, *b"RSLT"),
         Some(MatchmakingResult::SuccessCreatedGame.as_i64())
     );
-    assert_eq!(engine.game(gid).unwrap().players.len(), 8);
+    assert_eq!(engine.game(gid).unwrap().players.len(), SESSION_MAX_PLAYERS);
+    assert_eq!(engine.games().count(), 2);
+}
+
+#[test]
+fn matchmaking_session_join_preferences_support_browser_selection_and_creation() {
+    let mut engine = GameManagerEngine::default();
+    for i in 1_i64..=5 {
+        engine.register_player(
+            i * 100,
+            format!("P{i}"),
+            test_addr(u8::try_from(i).unwrap()),
+        );
+    }
+
+    let (_, gid1, _) = engine
+        .start_matchmaking_with_preference(
+            100,
+            parsed_mm(1, "P1", 6, test_addr(1), &[]).unwrap(),
+            SessionJoinPreference::Auto,
+            1_000,
+        )
+        .unwrap();
+    engine.set_game_state(gid1, GameState::InGame);
+
+    // CreateNewPublic forces a separate public session even though Session 1 only has 1 player.
+    let (_, gid2, _) = engine
+        .start_matchmaking_with_preference(
+            200,
+            parsed_mm(2, "P2", 6, test_addr(2), &[]).unwrap(),
+            SessionJoinPreference::CreateNewPublic,
+            1_001,
+        )
+        .unwrap();
+    assert_ne!(gid1, gid2);
+    assert!(engine.game(gid2).unwrap().is_public());
+    engine.set_game_state(gid2, GameState::InGame);
+
+    // JoinSession(gid2) places Player 3 directly into Session 2.
+    let (_, chosen3, _) = engine
+        .start_matchmaking_with_preference(
+            300,
+            parsed_mm(3, "P3", 6, test_addr(3), &[]).unwrap(),
+            SessionJoinPreference::JoinSession(gid2),
+            1_002,
+        )
+        .unwrap();
+    assert_eq!(chosen3, gid2);
+    assert_eq!(engine.game(gid1).unwrap().players.len(), 1);
+    assert_eq!(engine.game(gid2).unwrap().players.len(), 2);
+
+    // CreateNewPrivate opens a private session excluded from public matchmaking.
+    let (_, gid_prv, _) = engine
+        .start_matchmaking_with_preference(
+            400,
+            parsed_mm(4, "P4", 6, test_addr(4), &[]).unwrap(),
+            SessionJoinPreference::CreateNewPrivate,
+            1_003,
+        )
+        .unwrap();
+    assert!(!engine.game(gid_prv).unwrap().is_public());
+    engine.set_game_state(gid_prv, GameState::InGame);
+
+    // JoinSession targeting a private or unknown session falls back to Auto (gid1).
+    let (_, chosen5, _) = engine
+        .start_matchmaking_with_preference(
+            500,
+            parsed_mm(5, "P5", 6, test_addr(5), &[]).unwrap(),
+            SessionJoinPreference::JoinSession(gid_prv),
+            1_004,
+        )
+        .unwrap();
+    assert_eq!(chosen5, gid1);
 }
 
 #[test]

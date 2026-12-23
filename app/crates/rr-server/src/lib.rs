@@ -9,6 +9,7 @@
 pub mod cli;
 pub mod error;
 pub mod lifecycle;
+pub mod lobby;
 pub mod ports;
 pub mod runtime;
 pub mod worker_sync;
@@ -16,14 +17,19 @@ pub mod worker_sync;
 pub use cli::{CliAction, HEADLESS_USAGE, HeadlessCliArgs};
 pub use error::{ErrorActionability, PortBlocker, PortProtocol, ServerError, UserRemediation};
 pub use lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
+pub use lobby::{
+    ConnectedPlayerInfo, DEFAULT_SERVER_MAX_PLAYERS, KnownPlayerProfile, LobbyConfig,
+    LobbyDispatchOutcome, LobbyManager, LobbyProfileStore, LobbySnapshot, MAX_AVATAR_BYTES,
+    PeerRouteMode, PlayerPeerMetadata, SESSION_MAX_PLAYERS, SessionPlayerSummary, SessionSummary,
+};
 pub use ports::{
     BoundServerAddrs, ServerPorts, check_ports_available, identify_port_blocker,
     parse_linux_ss_blocker, parse_windows_netstat_pid, parse_windows_tasklist_name,
 };
 pub use runtime::{GameServerConfig, GameServerHandle};
 pub use worker_sync::{
-    WorkerHeartbeatConfig, WorkerRegistrationHandle, WorkerSyncClient, WorkerSyncMode,
-    spawn_heartbeat_loop,
+    StatsProvider, WorkerHeartbeatConfig, WorkerRegistrationHandle, WorkerSyncClient,
+    WorkerSyncMode, spawn_heartbeat_loop, spawn_heartbeat_loop_with_stats,
 };
 
 /// Returns a short identity banner describing this server build.

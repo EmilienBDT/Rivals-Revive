@@ -223,8 +223,21 @@ fn headless_cli_parses_relay_only_env_and_validates_inputs() -> TestResult {
     assert!(cfg.iroh_config.relay_only);
     assert!(cfg.worker_sync.is_some());
 
-    // Rejects invalid max-players and non-official ID prefixes.
-    assert!(HeadlessCliArgs::parse_from(["--max-players", "99"], |_| None).is_err());
+    // Default max players is 0 (unlimited across sessions).
+    let CliAction::Run(default_args) = HeadlessCliArgs::parse_from(["--headless"], |_| None)?
+    else {
+        return Err("expected CliAction::Run".into());
+    };
+    assert_eq!(default_args.max_players, 0);
+
+    // Accepts the full u16 transport ceiling (65_535) and rejects overflow (65_536).
+    let CliAction::Run(max_args) =
+        HeadlessCliArgs::parse_from(["--max-players", "65535"], |_| None)?
+    else {
+        return Err("expected CliAction::Run".into());
+    };
+    assert_eq!(max_args.max_players, u16::MAX);
+    assert!(HeadlessCliArgs::parse_from(["--max-players", "65536"], |_| None).is_err());
     assert!(HeadlessCliArgs::parse_from(["--id", "pub_wrong"], |_| None).is_err());
 
     // Rejects Worker registration without --relay-only.

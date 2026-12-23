@@ -15,10 +15,11 @@ pub use server::{
     ServerEntry, ServerStatus, ServerVisibility,
 };
 pub use validation::{
-    DEFAULT_MAX_PLAYERS, IROH_ENDPOINT_ID_HEX_LEN, MAX_MAX_PLAYERS, MAX_PASSWORD_LEN,
-    MAX_PLAYER_NAME_LEN, MAX_RELAY_URL_LEN, MAX_SERVER_NAME_LEN, MIN_MAX_PLAYERS, MIN_PASSWORD_LEN,
-    MIN_SERVER_NAME_LEN, sanitize_player_name, validate_iroh_endpoint_id, validate_max_players,
-    validate_password, validate_relay_url, validate_server_name,
+    DEFAULT_MAX_PLAYERS, IROH_ENDPOINT_ID_HEX_LEN, MAX_CONFIGURABLE_SERVER_PLAYERS,
+    MAX_PASSWORD_LEN, MAX_PLAYER_NAME_LEN, MAX_RELAY_URL_LEN, MAX_SERVER_NAME_LEN,
+    MIN_PASSWORD_LEN, MIN_SERVER_NAME_LEN, SESSION_MAX_PLAYERS, exceeds_server_max, is_server_full,
+    sanitize_player_name, validate_iroh_endpoint_id, validate_max_players, validate_password,
+    validate_relay_url, validate_server_name,
 };
 
 /// Current REST API version prefix exposed by the Cloudflare Worker.

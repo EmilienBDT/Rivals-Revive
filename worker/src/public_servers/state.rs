@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use rr_api_types::{
     DIRECTORY_TTL_SECS, IrohEndpointInfo, PROTOCOL_VERSION, ServerEntry, ServerStatus,
-    ServerVisibility, ValidationError, validate_max_players, validate_server_name,
+    ServerVisibility, ValidationError, exceeds_server_max, is_server_full, validate_max_players,
+    validate_server_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,9 +32,9 @@ pub struct OfficialHeartbeatRequest {
     /// Public display name shown in the desktop Join tab.
     pub name: String,
     /// Currently connected players.
-    pub current_players: u8,
-    /// Maximum allowed player capacity (`1..=12`).
-    pub max_players: u8,
+    pub current_players: u16,
+    /// Maximum allowed player capacity (`0` = unlimited across sessions).
+    pub max_players: u16,
     /// Number of active game sessions currently hosted on the node.
     pub active_sessions: u16,
     /// Current availability state.
@@ -64,7 +65,7 @@ impl OfficialHeartbeatRequest {
         }
         validate_server_name(&self.name)?;
         validate_max_players(self.max_players)?;
-        if self.current_players > self.max_players {
+        if exceeds_server_max(self.current_players, self.max_players) {
             return Err(WorkerError::from(
                 ValidationError::CurrentPlayersExceedsMax {
                     current: self.current_players,
@@ -90,9 +91,9 @@ pub struct OfficialServerRecord {
     /// Trimmed display name.
     pub name: String,
     /// Connected player count.
-    pub current_players: u8,
-    /// Maximum capacity (`1..=12`).
-    pub max_players: u8,
+    pub current_players: u16,
+    /// Maximum capacity (`0` = unlimited across sessions).
+    pub max_players: u16,
     /// Active sessions hosted by this node.
     pub active_sessions: u16,
     /// Current availability state.
@@ -154,7 +155,8 @@ impl OfficialRegistryState {
             ));
         }
 
-        let status = if req.status == ServerStatus::Online && req.current_players >= req.max_players
+        let status = if req.status == ServerStatus::Online
+            && is_server_full(req.current_players, req.max_players)
         {
             ServerStatus::Full
         } else {

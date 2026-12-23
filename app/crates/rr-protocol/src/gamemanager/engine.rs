@@ -12,7 +12,7 @@ use super::constants::{
     CMD_UPDATE_HOST_MIGRATION_STATUS, CMD_UPDATE_MESH_CONNECTION, COMP_GAME_MANAGER,
     DEFAULT_MIGRATION_TIMEOUT_SECS, GameDestructionReason, GameState, HostMigrationType,
     INITIAL_GAME_ID, MatchmakingResult, MeshStatus, PlayerRemovedReason, PlayerState,
-    REJOIN_GRACE_SECS,
+    REJOIN_GRACE_SECS, SESSION_MAX_PLAYERS,
 };
 use super::packets::{
     GameParams, GameSetupReason, GameSetupSnapshot, MeshConnectionUpdate, ReplicatedPlayerInfo,
@@ -58,6 +58,8 @@ pub struct GameManagerConfig {
     pub rejoin_grace_secs: i64,
     /// Timeout (seconds) before a stalled host migration is forcefully completed.
     pub migration_timeout_secs: i64,
+    /// Maximum players allowed per `AllDrive` session (clamped to `1..=SESSION_MAX_PLAYERS`).
+    pub max_players_per_session: usize,
 }
 
 impl Default for GameManagerConfig {
@@ -74,8 +76,24 @@ impl Default for GameManagerConfig {
             lone_host_removal: false,
             rejoin_grace_secs: REJOIN_GRACE_SECS,
             migration_timeout_secs: DEFAULT_MIGRATION_TIMEOUT_SECS,
+            max_players_per_session: SESSION_MAX_PLAYERS,
         }
     }
+}
+
+/// Optional one-shot matchmaking routing hint supplied by the in-app session browser
+/// before launching `NFS14.exe`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionJoinPreference {
+    /// Default native behavior: join the first open public session, or create one if full.
+    #[default]
+    Auto,
+    /// Join a specific public session if it is still joinable and below capacity; else fall back to [`Self::Auto`].
+    JoinSession(i64),
+    /// Skip existing sessions and create a new public session.
+    CreateNewPublic,
+    /// Skip existing sessions and create a new private session (excluded from public matchmaking).
+    CreateNewPrivate,
 }
 
 /// Online player tracked by [`GameManagerEngine`].
@@ -329,6 +347,27 @@ impl GameManagerEngine {
         request: StartMatchmakingRequest,
         now_secs: i64,
     ) -> Result<(i64, i64, Vec<TargetedNotification>), ProtocolError> {
+        self.start_matchmaking_with_preference(
+            requester_uid,
+            request,
+            SessionJoinPreference::Auto,
+            now_secs,
+        )
+    }
+
+    /// Executes find-or-create matchmaking (`startMatchmaking` `4/13`) honoring an optional
+    /// one-shot [`SessionJoinPreference`] from the in-app session browser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::TdfEncode`] if building notifications fails.
+    pub fn start_matchmaking_with_preference(
+        &mut self,
+        requester_uid: i64,
+        mut request: StartMatchmakingRequest,
+        preference: SessionJoinPreference,
+        now_secs: i64,
+    ) -> Result<(i64, i64, Vec<TargetedNotification>), ProtocolError> {
         let msid = self.alloc_msid();
         if let Some(addr) = request.player_addr {
             self.update_player_addr(requester_uid, addr);
@@ -336,7 +375,37 @@ impl GameManagerEngine {
         self.update_player_persona(requester_uid, &request.game_params.game_name);
 
         let avoid: BTreeSet<i64> = request.avoid_game_ids.into_iter().collect();
-        let chosen_gid = self.find_public_game(requester_uid, &avoid, now_secs);
+        let chosen_gid = match preference {
+            SessionJoinPreference::Auto => self.find_public_game(requester_uid, &avoid, now_secs),
+            SessionJoinPreference::JoinSession(target_gid) => {
+                if self
+                    .games
+                    .get(&target_gid)
+                    .is_some_and(|g| self.is_joinable_game(g, requester_uid, now_secs, false))
+                {
+                    Some(target_gid)
+                } else {
+                    self.find_public_game(requester_uid, &avoid, now_secs)
+                }
+            }
+            SessionJoinPreference::CreateNewPublic => {
+                request
+                    .game_params
+                    .attributes
+                    .insert("gameMembershipRequirements".to_owned(), "Public".to_owned());
+                None
+            }
+            SessionJoinPreference::CreateNewPrivate => {
+                request.game_params.attributes.insert(
+                    "gameMembershipRequirements".to_owned(),
+                    "Private".to_owned(),
+                );
+                if matches!(request.game_params.game_settings, 0 | 287) {
+                    request.game_params.game_settings = 276;
+                }
+                None
+            }
+        };
 
         let Some(gid) = chosen_gid else {
             let gid = self.insert_new_game(requester_uid, request.game_params, now_secs);
@@ -910,9 +979,33 @@ impl GameManagerEngine {
         Ok(notifications)
     }
 
-    fn insert_new_game(&mut self, host_uid: i64, params: GameParams, now_secs: i64) -> i64 {
+    const fn effective_session_cap(&self) -> usize {
+        let cap = self.config.max_players_per_session;
+        if cap == 0 {
+            1
+        } else if cap > SESSION_MAX_PLAYERS {
+            SESSION_MAX_PLAYERS
+        } else {
+            cap
+        }
+    }
+
+    fn insert_new_game(&mut self, host_uid: i64, mut params: GameParams, now_secs: i64) -> i64 {
         let gid = self.next_gid;
         self.next_gid = self.next_gid.saturating_add(1);
+
+        let capped = params.max_players.clamp(1, self.effective_session_cap());
+        params.max_players = capped;
+        let cap_sum: i64 = params
+            .slot_capacities
+            .iter()
+            .copied()
+            .filter(|&v| v > 0)
+            .sum();
+        let capped_i64 = i64::try_from(capped).unwrap_or(6);
+        if params.slot_capacities.is_empty() || cap_sum > capped_i64 || cap_sum == 0 {
+            params.slot_capacities = vec![capped_i64, 0, 0, 0];
+        }
 
         let mut players = BTreeMap::new();
         players.insert(
@@ -969,19 +1062,27 @@ impl GameManagerEngine {
         existing_uids
     }
 
+    fn is_joinable_game(
+        &self,
+        game: &GameSession,
+        uid: i64,
+        now_secs: i64,
+        honor_rejoin_grace: bool,
+    ) -> bool {
+        game.is_public()
+            && !game.players.contains_key(&uid)
+            && (self.config.join_migrated_games || !game.migrated)
+            && self.players.get(&game.host_uid).is_some_and(|h| h.online)
+            && game.state.is_joinable()
+            && game.players.len() < game.params.max_players
+            && (!honor_rejoin_grace || self.left_ago(uid, game.gid, now_secs).is_none())
+    }
+
     fn find_public_game(&self, uid: i64, avoid: &BTreeSet<i64>, now_secs: i64) -> Option<i64> {
         let joinable: Vec<i64> = self
             .games
             .values()
-            .filter(|game| {
-                game.is_public()
-                    && !game.players.contains_key(&uid)
-                    && (self.config.join_migrated_games || !game.migrated)
-                    && self.players.get(&game.host_uid).is_some_and(|h| h.online)
-                    && game.state.is_joinable()
-                    && game.players.len() < game.params.max_players
-                    && self.left_ago(uid, game.gid, now_secs).is_none()
-            })
+            .filter(|game| self.is_joinable_game(game, uid, now_secs, true))
             .map(|game| game.gid)
             .collect();
 

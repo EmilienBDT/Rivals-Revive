@@ -9,6 +9,7 @@ use rr_api_types::{
     DIRECTORY_TTL_SECS, HeartbeatRequest, HeartbeatResponse, JoinPrivateRequest, JoinResponse,
     PROTOCOL_VERSION, PublicServersResponse, RegisterServerRequest, RegisterServerResponse,
     ServerEntry, ServerStatus, ServerVisibility, ValidationError, WORKER_HEARTBEAT_INTERVAL_SECS,
+    exceeds_server_max, is_server_full,
 };
 
 use super::store::{
@@ -184,7 +185,7 @@ impl<'a, S: DirectoryKv> DirectoryService<'a, S> {
                 "server not found or expired".to_owned(),
             ));
         }
-        if req.current_players > record.max_players {
+        if exceeds_server_max(req.current_players, record.max_players) {
             return Err(WorkerError::from(
                 ValidationError::CurrentPlayersExceedsMax {
                     current: req.current_players,
@@ -194,12 +195,13 @@ impl<'a, S: DirectoryKv> DirectoryService<'a, S> {
         }
 
         record.current_players = req.current_players;
-        record.status =
-            if req.status == ServerStatus::Online && req.current_players >= record.max_players {
-                ServerStatus::Full
-            } else {
-                req.status
-            };
+        record.status = if req.status == ServerStatus::Online
+            && is_server_full(req.current_players, record.max_players)
+        {
+            ServerStatus::Full
+        } else {
+            req.status
+        };
         if let Some(endpoint) = req.endpoint {
             record.endpoint = endpoint;
         }
@@ -360,7 +362,9 @@ impl<'a, S: DirectoryKv> DirectoryService<'a, S> {
             ));
         }
 
-        if record.status == ServerStatus::Full || record.current_players >= record.max_players {
+        if record.status == ServerStatus::Full
+            || is_server_full(record.current_players, record.max_players)
+        {
             return Err(WorkerError::ServerFull("server is full".to_owned()));
         }
 

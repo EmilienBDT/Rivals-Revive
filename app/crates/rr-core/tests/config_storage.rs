@@ -165,7 +165,7 @@ fn field_by_field_fallback_preserves_valid_values() -> TestResult {
             "ea_advanced_args": "-GameTime.MaxSimFps 60"
         },
         "host": {
-            "max_players": 99
+            "max_players": 99999
         },
         "worker": {
             "base_url": "http://insecure.example.com"

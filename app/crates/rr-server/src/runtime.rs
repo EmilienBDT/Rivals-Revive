@@ -1,11 +1,13 @@
 //! Cross-platform `GameServerHandle` orchestrating local protocol listeners
-//! (`Redirector`, `Blaze/ByteVault`, `QoS`), the incoming `iroh` P2P/DERP node,
-//! optional Cloudflare Worker `1-minute` heartbeat sync, and clean shutdown.
+//! (`Redirector`, `Blaze/ByteVault`, `QoS`), the shared multi-session [`LobbyManager`],
+//! the incoming `iroh` P2P/DERP node, optional Cloudflare Worker `1-minute` heartbeat
+//! sync, and clean shutdown.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rr_api_types::{
     DEFAULT_MAX_PLAYERS, IrohEndpointInfo, validate_max_players, validate_server_name,
@@ -16,36 +18,58 @@ use rr_network::{
     load_or_generate_secret_key,
 };
 use rr_protocol::blaze::{BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, RedirectorConfig};
-use rr_protocol::bytevault::{
-    ByteVaultServerState, is_http_prefix, serve_bytevault_tls_connection,
-};
+use rr_protocol::bytevault::{is_http_prefix, serve_bytevault_tls_connection};
 use rr_protocol::dlc::DlcInventory;
 use rr_protocol::fire2::Fire2Frame;
+use rr_protocol::gamemanager::GameManagerConfig;
 use rr_protocol::qos::{QosConfig, reply_qos_udp_once, serve_qos_http_stream};
 use rr_protocol::tls::{ServerIdentity, TlsServerConfig, accept_tls11_rc4};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::error::{PortProtocol, ServerError};
 use crate::lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
+use crate::lobby::{LobbyConfig, LobbyManager};
 use crate::ports::{BoundServerAddrs, ServerPorts, check_ports_available};
 use crate::worker_sync::{
-    WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode, spawn_heartbeat_loop,
+    StatsProvider, WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode,
+    spawn_heartbeat_loop_with_stats,
 };
+
+#[derive(Debug, Default)]
+struct LiveServerCounters {
+    online_players: AtomicU16,
+    active_sessions: AtomicU16,
+}
+
+impl LiveServerCounters {
+    fn store(&self, players: u16, sessions: u16) {
+        self.online_players.store(players, Ordering::Relaxed);
+        self.active_sessions.store(sessions, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> (u16, u16) {
+        (
+            self.online_players.load(Ordering::Relaxed),
+            self.active_sessions.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// Configuration passed to [`GameServerHandle::start`].
 #[derive(Debug, Clone)]
 pub struct GameServerConfig {
     /// Display name of the hosted server.
     pub server_name: String,
-    /// Maximum allowed player capacity (`1..=12`, default `6`).
-    pub max_players: u8,
+    /// Maximum total server players (`0` = unlimited; each `AllDrive` session caps at `6`).
+    pub max_players: u16,
     /// IPv4 address for local listeners (defaults to `127.0.0.1`).
     pub bind_ip: Ipv4Addr,
     /// Local listener ports.
     pub ports: ServerPorts,
-    /// Optional override for the persistent data directory (PKI + `iroh` key).
+    /// Optional override for the persistent data directory (PKI, `iroh` key, lobby, stats).
     pub data_root: Option<PathBuf>,
     /// `iroh` QUIC/DERP configuration.
     pub iroh_config: IrohNodeConfig,
@@ -101,6 +125,7 @@ pub struct GameServerHandle {
     bound_addrs: BoundServerAddrs,
     iroh_node: Arc<IrohNode>,
     mesh: Arc<PeerMeshRouter>,
+    lobby: Arc<Mutex<LobbyManager>>,
     shutdown_token: ShutdownToken,
     progress_tx: watch::Sender<LifecycleSnapshot>,
     listener_tasks: Vec<JoinHandle<()>>,
@@ -114,7 +139,7 @@ impl GameServerHandle {
     /// # Errors
     ///
     /// Returns [`ServerError`] on validation, port conflict, certificate, `iroh`,
-    /// listener bind, or Worker registration failure. All partial resources are rolled back.
+    /// listener bind, lobby initialization, or Worker registration failure.
     pub async fn start(config: GameServerConfig) -> Result<Self, ServerError> {
         let (tx, _rx) = watch::channel(LifecycleSnapshot::default());
         Self::start_with_progress(config, tx).await
@@ -141,32 +166,20 @@ impl GameServerHandle {
             err
         };
 
-        // 1. Validate configuration & probe local ports.
         emit(StartupPhase::CheckingPorts, "Checking local ports...");
-        if let Err(err) = validate_config(&config) {
-            return Err(fail(err));
-        }
-        if config.check_ports_before_bind
-            && let Err(err) = check_ports_available(config.bind_ip, config.ports)
-        {
+        if let Err(err) = preflight_checks(&config) {
             return Err(fail(err));
         }
 
-        // 2. Prepare persistent paths & OTG3 TLS 1.1 certificate.
         emit(
             StartupPhase::PreparingCert,
             "Preparing local TLS certificate...",
         );
-        let paths = match resolve_paths(config.data_root.as_ref()) {
-            Ok(p) => p,
+        let (paths, identity) = match prepare_identity(config.data_root.as_ref()) {
+            Ok(pair) => pair,
             Err(err) => return Err(fail(err)),
         };
-        let identity = match ServerIdentity::load_or_generate(&paths.pki_dir()) {
-            Ok(id) => Arc::new(id),
-            Err(err) => return Err(fail(ServerError::CertificateInit(err.to_string()))),
-        };
 
-        // 3. Bind encrypted iroh endpoint.
         emit(
             StartupPhase::StartingIroh,
             "Starting encrypted iroh tunnel...",
@@ -177,7 +190,6 @@ impl GameServerHandle {
                 Err(err) => return Err(fail(err)),
             };
 
-        // 4. Bind all 5 local protocol listeners atomically (rollback iroh on failure).
         emit(
             StartupPhase::BindingListeners,
             "Binding protocol listeners...",
@@ -190,42 +202,48 @@ impl GameServerHandle {
             }
         };
         let bound_addrs = bound_sockets.addrs;
+        let core_cfg = build_core_config(&bound_addrs);
 
+        let lobby = match init_lobby(config.max_players, &core_cfg, &paths) {
+            Ok(mgr) => Arc::new(Mutex::new(mgr)),
+            Err(err) => {
+                iroh_node.endpoint().close().await;
+                return Err(fail(err));
+            }
+        };
+
+        let counters = Arc::new(LiveServerCounters::default());
         let shutdown_token = ShutdownToken::new();
         let mesh = Arc::new(PeerMeshRouter::new());
         let demux_handles = Arc::new(Mutex::new(Vec::new()));
 
         let listener_tasks = spawn_protocol_tasks(
             bound_sockets,
+            core_cfg,
             Arc::clone(&identity),
             Arc::clone(&iroh_node),
             Arc::clone(&mesh),
+            Arc::clone(&lobby),
+            Arc::clone(&counters),
             Arc::clone(&demux_handles),
             config.host_gameplay_udp,
             shutdown_token.clone(),
         );
 
-        // 5. Optionally register with Cloudflare Worker directory & start 1-minute heartbeat.
-        let worker_task = if let Some(worker_cfg) = config.worker_sync {
-            emit(
-                StartupPhase::RegisteringWorker,
-                "Registering with online directory...",
-            );
-            match start_worker_sync(
-                worker_cfg,
-                iroh_node.endpoint_info(),
-                shutdown_token.clone(),
-            )
-            .await
-            {
-                Ok(task) => Some(task),
-                Err(err) => {
-                    abort_startup(&shutdown_token, listener_tasks, &iroh_node).await;
-                    return Err(fail(err));
-                }
+        let worker_task = match start_optional_worker_sync(
+            config.worker_sync,
+            iroh_node.endpoint_info(),
+            &counters,
+            &shutdown_token,
+            &progress_tx,
+        )
+        .await
+        {
+            Ok(task) => task,
+            Err(err) => {
+                abort_startup(&shutdown_token, listener_tasks, &iroh_node).await;
+                return Err(fail(err));
             }
-        } else {
-            None
         };
 
         emit(StartupPhase::Running, "Server is online and ready.");
@@ -233,6 +251,7 @@ impl GameServerHandle {
             bound_addrs,
             iroh_node,
             mesh,
+            lobby,
             shutdown_token,
             progress_tx,
             listener_tasks,
@@ -253,8 +272,7 @@ impl GameServerHandle {
         self.iroh_node.endpoint_info()
     }
 
-    /// Returns a cloned `iroh` [`EndpointAddr`](rr_network::iroh::EndpointAddr)-compatible
-    /// reference to the underlying [`IrohNode`].
+    /// Returns a reference to the underlying [`IrohNode`].
     #[must_use]
     pub fn iroh_node(&self) -> &IrohNode {
         &self.iroh_node
@@ -266,8 +284,14 @@ impl GameServerHandle {
         Arc::clone(&self.mesh)
     }
 
-    /// Gracefully stops all listeners, active `iroh` peer demuxers, Worker heartbeats,
-    /// and closes the `iroh` endpoint so zero sockets remain leaked.
+    /// Returns a cloned handle to the shared multi-session [`LobbyManager`].
+    #[must_use]
+    pub fn lobby(&self) -> Arc<Mutex<LobbyManager>> {
+        Arc::clone(&self.lobby)
+    }
+
+    /// Gracefully stops all listeners, migration timer, active `iroh` peer demuxers,
+    /// Worker heartbeats, and closes the `iroh` endpoint so zero sockets remain leaked.
     pub async fn shutdown(self) {
         let _ = self.progress_tx.send(LifecycleSnapshot::new(
             StartupPhase::Stopping,
@@ -309,6 +333,32 @@ struct BoundSockets {
     addrs: BoundServerAddrs,
 }
 
+fn build_core_config(addrs: &BoundServerAddrs) -> BlazeCoreConfig {
+    BlazeCoreConfig {
+        redirector: RedirectorConfig {
+            blaze_port: addrs.blaze_tcp.port(),
+            ..RedirectorConfig::default()
+        },
+        qos_port: addrs.qos_udp_primary.port(),
+        ..BlazeCoreConfig::default()
+    }
+}
+
+fn init_lobby(
+    server_max_players: u16,
+    core_cfg: &BlazeCoreConfig,
+    paths: &AppPaths,
+) -> Result<LobbyManager, ServerError> {
+    LobbyManager::new(
+        LobbyConfig {
+            server_max_players,
+            blaze_core: core_cfg.clone(),
+            game_manager: GameManagerConfig::default(),
+        },
+        Some(&paths.data_dir()),
+    )
+}
+
 async fn abort_startup(shutdown: &ShutdownToken, tasks: Vec<JoinHandle<()>>, iroh_node: &IrohNode) {
     shutdown.cancel();
     for task in tasks {
@@ -316,6 +366,23 @@ async fn abort_startup(shutdown: &ShutdownToken, tasks: Vec<JoinHandle<()>>, iro
         let _ = task.await;
     }
     iroh_node.endpoint().close().await;
+}
+
+fn preflight_checks(config: &GameServerConfig) -> Result<(), ServerError> {
+    validate_config(config)?;
+    if config.check_ports_before_bind {
+        check_ports_available(config.bind_ip, config.ports)?;
+    }
+    Ok(())
+}
+
+fn prepare_identity(
+    data_root: Option<&PathBuf>,
+) -> Result<(AppPaths, Arc<ServerIdentity>), ServerError> {
+    let paths = resolve_paths(data_root)?;
+    let identity = ServerIdentity::load_or_generate(&paths.pki_dir())
+        .map_err(|err| ServerError::CertificateInit(err.to_string()))?;
+    Ok((paths, Arc::new(identity)))
 }
 
 fn validate_config(config: &GameServerConfig) -> Result<(), ServerError> {
@@ -423,9 +490,31 @@ fn map_bind_err(port: u16, protocol: PortProtocol, err: &std::io::Error) -> Serv
     }
 }
 
+async fn start_optional_worker_sync(
+    worker_sync: Option<WorkerHeartbeatConfig>,
+    endpoint: IrohEndpointInfo,
+    counters: &Arc<LiveServerCounters>,
+    shutdown: &ShutdownToken,
+    progress_tx: &watch::Sender<LifecycleSnapshot>,
+) -> Result<Option<JoinHandle<()>>, ServerError> {
+    let Some(worker_cfg) = worker_sync else {
+        return Ok(None);
+    };
+    let _ = progress_tx.send(LifecycleSnapshot::new(
+        StartupPhase::RegisteringWorker,
+        Some("Registering with online directory...".to_owned()),
+    ));
+    let c = Arc::clone(counters);
+    let stats_provider: StatsProvider = Arc::new(move || c.load());
+    start_worker_sync(worker_cfg, endpoint, stats_provider, shutdown.clone())
+        .await
+        .map(Some)
+}
+
 async fn start_worker_sync(
     cfg: WorkerHeartbeatConfig,
     endpoint: IrohEndpointInfo,
+    stats: StatsProvider,
     shutdown: ShutdownToken,
 ) -> Result<JoinHandle<()>, ServerError> {
     let client = WorkerSyncClient::new(cfg.worker_base_url)?;
@@ -435,46 +524,49 @@ async fn start_worker_sync(
         official = handle.is_official,
         "registered server with Worker directory"
     );
-    Ok(spawn_heartbeat_loop(
+    Ok(spawn_heartbeat_loop_with_stats(
         client,
         handle,
         cfg.mode,
         endpoint,
         cfg.heartbeat_interval,
+        stats,
         shutdown,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_protocol_tasks(
     sockets: BoundSockets,
+    core_cfg: BlazeCoreConfig,
     identity: Arc<ServerIdentity>,
     iroh_node: Arc<IrohNode>,
     mesh: Arc<PeerMeshRouter>,
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
     demux_handles: Arc<Mutex<Vec<HostConnectionDemux>>>,
     host_gameplay_udp: Option<SocketAddr>,
     shutdown: ShutdownToken,
 ) -> Vec<JoinHandle<()>> {
-    let blaze_port = sockets.addrs.blaze_tcp.port();
     let qos_cfg = QosConfig {
         port: sockets.addrs.qos_udp_primary.port(),
         ..QosConfig::default()
-    };
-    let core_cfg = BlazeCoreConfig {
-        redirector: RedirectorConfig {
-            blaze_port,
-            ..RedirectorConfig::default()
-        },
-        qos_port: qos_cfg.port,
-        ..BlazeCoreConfig::default()
     };
 
     let redir_task = spawn_redirector_loop(
         sockets.redirector_tcp,
         Arc::clone(&identity),
-        core_cfg.clone(),
+        core_cfg,
         shutdown.clone(),
     );
-    let blaze_task = spawn_blaze_loop(sockets.blaze_tcp, identity, core_cfg, shutdown.clone());
+    let blaze_task = spawn_blaze_loop(
+        sockets.blaze_tcp,
+        identity,
+        Arc::clone(&lobby),
+        Arc::clone(&counters),
+        shutdown.clone(),
+    );
+    let migration_task = spawn_migration_timer_loop(lobby, counters, shutdown.clone());
     let qos_http_task = spawn_qos_http_loop(sockets.qos_http_tcp, qos_cfg, shutdown.clone());
     let qos_udp1_task = spawn_qos_udp_loop(sockets.qos_udp_primary, qos_cfg, shutdown.clone());
     let qos_udp2_task = spawn_qos_udp_loop(sockets.qos_udp_secondary, qos_cfg, shutdown.clone());
@@ -489,6 +581,7 @@ fn spawn_protocol_tasks(
     vec![
         redir_task,
         blaze_task,
+        migration_task,
         qos_http_task,
         qos_udp1_task,
         qos_udp2_task,
@@ -511,7 +604,7 @@ fn spawn_redirector_loop(
                     let id = Arc::clone(&identity);
                     let cfg = core_cfg.clone();
                     tokio::spawn(async move {
-                        handle_blaze_or_bytevault(stream, peer, id, cfg, false).await;
+                        handle_redirector_connection(stream, peer, id, cfg).await;
                     });
                 }
             }
@@ -519,10 +612,40 @@ fn spawn_redirector_loop(
     })
 }
 
+async fn handle_redirector_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    identity: Arc<ServerIdentity>,
+    core_cfg: BlazeCoreConfig,
+) {
+    let Ok(mut tls) = accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await else {
+        return;
+    };
+    let mut router = BlazeCoreRouter::new(core_cfg);
+    let mut session = BlazeSessionState::new(peer_ipv4(peer));
+    let mut buf = Vec::new();
+    loop {
+        match tls.read_app_data().await {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => return,
+        }
+        while let Ok(Some((frame, consumed))) = Fire2Frame::try_decode_prefix(&buf) {
+            buf.drain(..consumed);
+            if let Ok(Some(outcome)) = router.handle_frame(&mut session, &frame, now_unix_secs())
+                && let Ok(encoded) = outcome.reply.encode()
+                && tls.write_app_data(&encoded).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
 fn spawn_blaze_loop(
     listener: TcpListener,
     identity: Arc<ServerIdentity>,
-    core_cfg: BlazeCoreConfig,
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -532,9 +655,10 @@ fn spawn_blaze_loop(
                 accepted = listener.accept() => {
                     let Ok((stream, peer)) = accepted else { break; };
                     let id = Arc::clone(&identity);
-                    let cfg = core_cfg.clone();
+                    let mgr = Arc::clone(&lobby);
+                    let cnt = Arc::clone(&counters);
                     tokio::spawn(async move {
-                        handle_blaze_or_bytevault(stream, peer, id, cfg, true).await;
+                        handle_blaze_or_bytevault(stream, peer, id, mgr, cnt).await;
                     });
                 }
             }
@@ -546,56 +670,108 @@ async fn handle_blaze_or_bytevault(
     stream: TcpStream,
     peer: SocketAddr,
     identity: Arc<ServerIdentity>,
-    core_cfg: BlazeCoreConfig,
-    allow_bytevault: bool,
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
 ) {
-    let tls_cfg = TlsServerConfig::default();
-    let Ok(mut tls) = accept_tls11_rc4(stream, &identity, &tls_cfg).await else {
+    let Ok(mut tls) = accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await else {
         return;
     };
     let Ok(Some(first_chunk)) = tls.read_app_data().await else {
         return;
     };
 
-    if allow_bytevault && is_http_prefix(&first_chunk) {
-        let mut bv_state = ByteVaultServerState::new();
+    if is_http_prefix(&first_chunk) {
+        let mut bv_state = lobby.lock().await.bytevault_snapshot();
         let inventory = DlcInventory::complete_edition();
         let _ =
             serve_bytevault_tls_connection(&mut tls, first_chunk, &mut bv_state, &inventory).await;
+        lobby.lock().await.sync_bytevault_uploads(&bv_state);
         return;
     }
 
-    let client_ip = match peer.ip() {
-        std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or(Ipv4Addr::LOCALHOST),
-    };
-    let mut router = BlazeCoreRouter::new(core_cfg);
-    let mut session = BlazeSessionState::new(client_ip);
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<Fire2Frame>();
+    let mut session = BlazeSessionState::new(peer_ipv4(peer));
     let mut buf = first_chunk;
 
-    loop {
+    'conn: loop {
         while let Ok(Some((frame, consumed))) = Fire2Frame::try_decode_prefix(&buf) {
             buf.drain(..consumed);
-            if let Ok(Some(outcome)) = router.handle_frame(&mut session, &frame, now_unix_secs()) {
-                if let Ok(encoded) = outcome.reply.encode()
-                    && tls.write_app_data(&encoded).await.is_err()
-                {
-                    return;
-                }
-                for notif in outcome.notifications {
-                    if let Ok(encoded) = notif.encode()
-                        && tls.write_app_data(&encoded).await.is_err()
-                    {
-                        return;
-                    }
+            let outcome = {
+                let mut mgr = lobby.lock().await;
+                let res =
+                    mgr.handle_blaze_frame(&mut session, &frame, Some(&notify_tx), now_unix_secs());
+                let (players, sessions) = mgr.live_counts();
+                counters.store(players, sessions);
+                res
+            };
+            let Ok(outcome) = outcome else {
+                break 'conn;
+            };
+            if let Some(reply) = outcome.reply
+                && write_frame(&mut tls, &reply).await.is_err()
+            {
+                break 'conn;
+            }
+            for notif in outcome.direct_notifications {
+                if write_frame(&mut tls, &notif).await.is_err() {
+                    break 'conn;
                 }
             }
         }
-        match tls.read_app_data().await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            Ok(None) | Err(_) => return,
+
+        tokio::select! {
+            maybe_notif = notify_rx.recv() => {
+                if let Some(notif) = maybe_notif
+                    && write_frame(&mut tls, &notif).await.is_err()
+                {
+                    break 'conn;
+                }
+            }
+            read_res = tls.read_app_data() => {
+                match read_res {
+                    Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+                    Ok(None) | Err(_) => break 'conn,
+                }
+            }
         }
     }
+
+    if let Some(uid) = session.uid {
+        let mut mgr = lobby.lock().await;
+        let _ = mgr.disconnect_player(uid, now_unix_secs());
+        let (players, sessions) = mgr.live_counts();
+        counters.store(players, sessions);
+    }
+}
+
+async fn write_frame(
+    tls: &mut rr_protocol::tls::TlsStream<TcpStream>,
+    frame: &Fire2Frame,
+) -> Result<(), ()> {
+    let encoded = frame.encode().map_err(|_| ())?;
+    tls.write_app_data(&encoded).await.map_err(|_| ())
+}
+
+fn spawn_migration_timer_loop(
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
+    mut shutdown: ShutdownToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    let mut mgr = lobby.lock().await;
+                    let _ = mgr.tick_migrations(now_unix_secs());
+                    let (players, sessions) = mgr.live_counts();
+                    counters.store(players, sessions);
+                }
+            }
+        }
+    })
 }
 
 fn spawn_qos_http_loop(
@@ -609,10 +785,7 @@ fn spawn_qos_http_loop(
                 () = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, peer)) = accepted else { break; };
-                    let peer_ip = match peer.ip() {
-                        std::net::IpAddr::V4(v4) => v4,
-                        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or(Ipv4Addr::LOCALHOST),
-                    };
+                    let peer_ip = peer_ipv4(peer);
                     tokio::spawn(async move {
                         let _ = serve_qos_http_stream(&mut stream, &qos_cfg, peer_ip).await;
                     });
@@ -667,6 +840,13 @@ fn spawn_iroh_accept_loop(
             }
         }
     })
+}
+
+fn peer_ipv4(addr: SocketAddr) -> Ipv4Addr {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or(Ipv4Addr::LOCALHOST),
+    }
 }
 
 fn now_unix_secs() -> i64 {

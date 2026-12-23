@@ -37,9 +37,9 @@ pub struct StoredServerRecord {
     /// `true` for official servers operated by Rivals Revive.
     pub official: bool,
     /// Current connected player count.
-    pub current_players: u8,
-    /// Maximum allowed player capacity (`1..=12`).
-    pub max_players: u8,
+    pub current_players: u16,
+    /// Maximum allowed player capacity (`0` = unlimited across sessions).
+    pub max_players: u16,
     /// Current availability status.
     pub status: ServerStatus,
     /// `iroh` addressing metadata.

@@ -79,9 +79,9 @@ pub struct ServerEntry {
     /// `true` for official servers operated by Rivals Revive.
     pub official: bool,
     /// Current number of connected players (host included when playing).
-    pub current_players: u8,
-    /// Maximum number of allowed players (`1..=12`).
-    pub max_players: u8,
+    pub current_players: u16,
+    /// Maximum number of allowed players (`0` = unlimited across sessions).
+    pub max_players: u16,
     /// Current server status.
     pub status: ServerStatus,
     /// `iroh` connection details for joining this server.
@@ -100,7 +100,7 @@ impl ServerEntry {
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_server_name(&self.name)?;
         validate_max_players(self.max_players)?;
-        if self.current_players > self.max_players {
+        if crate::exceeds_server_max(self.current_players, self.max_players) {
             return Err(ValidationError::CurrentPlayersExceedsMax {
                 current: self.current_players,
                 max: self.max_players,
@@ -127,8 +127,8 @@ pub struct RegisterServerRequest {
     pub name: String,
     /// Public listing or password-protected private server.
     pub visibility: ServerVisibility,
-    /// Maximum player capacity (`1..=12`).
-    pub max_players: u8,
+    /// Maximum player capacity (`0` = unlimited across sessions).
+    pub max_players: u16,
     /// Plaintext password sent over HTTPS only for [`ServerVisibility::Private`] servers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
@@ -208,7 +208,7 @@ impl fmt::Debug for RegisterServerResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
     /// Current number of connected players.
-    pub current_players: u8,
+    pub current_players: u16,
     /// Current server status.
     pub status: ServerStatus,
     /// Optional refreshed `iroh` endpoint info if relay URL changed.
@@ -222,12 +222,6 @@ impl HeartbeatRequest {
     /// # Errors
     /// Returns the first failing [`ValidationError`].
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.current_players > crate::validation::MAX_MAX_PLAYERS {
-            return Err(ValidationError::CurrentPlayersExceedsMax {
-                current: self.current_players,
-                max: crate::validation::MAX_MAX_PLAYERS,
-            });
-        }
         if let Some(ep) = &self.endpoint {
             ep.validate()?;
         }
@@ -293,9 +287,9 @@ pub struct JoinResponse {
     /// Visibility mode of the resolved server.
     pub visibility: ServerVisibility,
     /// Current connected player count.
-    pub current_players: u8,
-    /// Maximum allowed player count.
-    pub max_players: u8,
+    pub current_players: u16,
+    /// Maximum allowed player count (`0` = unlimited).
+    pub max_players: u16,
     /// `iroh` endpoint info to dial directly (or via DERP relay when `relay_only` is set).
     pub endpoint: IrohEndpointInfo,
     /// Server wire protocol version.

@@ -1,0 +1,817 @@
+//! Central multi-session `AllDrive` lobby manager coordinating `Blaze` Core,
+//! `GameManager` (strictly capped at `6` players per session), `ByteVault`,
+//! `NFS`/`SpeedWalls`, per-player notification channels, and atomic local storage.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rr_api_types::{DEFAULT_MAX_PLAYERS, is_server_full};
+use rr_protocol::blaze::{
+    BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, CMD_AUTH_ORIGIN_LOGIN,
+    CMD_USER_SESSIONS_RESUME_SESSION, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO, COMP_AUTHENTICATION,
+    COMP_USER_SESSIONS, KnownPlayer,
+};
+use rr_protocol::bytevault::{ByteVaultServerState, PICTURES_CATEGORY};
+use rr_protocol::fire2::Fire2Frame;
+use rr_protocol::gamemanager::{
+    CMD_START_MATCHMAKING, COMP_GAME_MANAGER, GameManagerConfig, GameManagerEngine, GameState,
+    SESSION_MAX_PLAYERS as PROTOCOL_SESSION_MAX_PLAYERS, SessionJoinPreference,
+    TargetedNotification, build_start_matchmaking_reply, parse_start_matchmaking_request,
+};
+use rr_protocol::nfs::{
+    AutologContext, COMP_ASSOCIATION_LISTS, COMP_GAME_REPORTING, COMP_NFS, COMP_STATS,
+    NfsAuxiliaryRouter, PlayerStatsStore,
+};
+use tokio::sync::mpsc;
+
+use super::store::{KnownPlayerProfile, LobbyProfileStore, validate_avatar_jpeg};
+use crate::error::ServerError;
+
+/// Default total server player cap (`0` = unlimited across sessions).
+pub const DEFAULT_SERVER_MAX_PLAYERS: u16 = DEFAULT_MAX_PLAYERS;
+
+/// Strict maximum number of players permitted inside a single `AllDrive` session.
+pub const SESSION_MAX_PLAYERS: usize = PROTOCOL_SESSION_MAX_PLAYERS;
+
+/// Observed `iroh` transport path mode for a connected peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerRouteMode {
+    /// Direct encrypted QUIC P2P path.
+    DirectP2p,
+    /// Relayed over DERP (always used for `--relay-only` official servers).
+    DerpRelay,
+    /// Local loopback connection on the same machine.
+    LocalLoopback,
+    /// Not yet classified.
+    #[default]
+    Unknown,
+}
+
+/// Optional transport and EA identity metadata attached to a connected player.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerPeerMetadata {
+    /// EA Account identifier used for persistent server bans.
+    pub ea_account_id: Option<String>,
+    /// Hex-encoded `iroh` `EndpointId`.
+    pub iroh_endpoint_id: Option<String>,
+    /// Current transport path classification.
+    pub route_mode: PeerRouteMode,
+    /// Assigned `PeerMeshRouter` slot, if bridged over `iroh`.
+    pub peer_slot: Option<u16>,
+}
+
+/// Configuration for [`LobbyManager`].
+#[derive(Debug, Clone)]
+pub struct LobbyConfig {
+    /// Maximum total online players on the server (`0` = unlimited).
+    pub server_max_players: u16,
+    /// `Blaze` Core dispatcher settings.
+    pub blaze_core: BlazeCoreConfig,
+    /// `GameManager` state-machine settings (session cap always clamped to `6`).
+    pub game_manager: GameManagerConfig,
+}
+
+impl Default for LobbyConfig {
+    fn default() -> Self {
+        Self {
+            server_max_players: DEFAULT_SERVER_MAX_PLAYERS,
+            blaze_core: BlazeCoreConfig::default(),
+            game_manager: GameManagerConfig::default(),
+        }
+    }
+}
+
+/// Snapshot view of one connected player exposed to UI, moderation, and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedPlayerInfo {
+    /// Primary `Blaze` UID.
+    pub uid: i64,
+    /// EA Account identifier, if known.
+    pub ea_account_id: Option<String>,
+    /// Reported `PersonaId` / career save identifier, if known.
+    pub persona_id: Option<i64>,
+    /// Active display name.
+    pub display_name: String,
+    /// Whether a validated JPEG avatar is stored in `ByteVault`.
+    pub has_avatar: bool,
+    /// Lowercase hex `SHA-256` digest of the player's avatar, if present.
+    pub avatar_sha256: Option<String>,
+    /// Hex-encoded `iroh` `EndpointId`, if known.
+    pub iroh_endpoint_id: Option<String>,
+    /// Current transport path mode (`DirectP2p`, `DerpRelay`, `LocalLoopback`, `Unknown`).
+    pub route_mode: PeerRouteMode,
+    /// Assigned `PeerMeshRouter` slot, if any.
+    pub peer_slot: Option<u16>,
+    /// Currently joined `AllDrive` session `GID`, if any.
+    pub current_session_gid: Option<i64>,
+    /// Number of owned official DLC entitlements reported by this player.
+    pub dlc_count: usize,
+    /// Unix timestamp (seconds) when the player connected.
+    pub connected_at_unix: i64,
+}
+
+/// Snapshot summary of one player seated in an `AllDrive` session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPlayerSummary {
+    /// Player `Blaze` UID.
+    pub uid: i64,
+    /// Display name.
+    pub display_name: String,
+    /// Seat index (`SID`/`CSID`, `0..6`).
+    pub slot: usize,
+    /// `true` when this player is the current session host.
+    pub is_host: bool,
+    /// Player session state.
+    pub state: rr_protocol::gamemanager::PlayerState,
+}
+
+/// Snapshot summary of one active `AllDrive` session for the host panel and in-app session browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Unique `Blaze` game identifier (`GID`).
+    pub gid: i64,
+    /// Display name of the session.
+    pub name: String,
+    /// `true` for public sessions visible in the in-app session browser.
+    pub is_public: bool,
+    /// Current host `Blaze` UID.
+    pub host_uid: i64,
+    /// Current host display name.
+    pub host_name: String,
+    /// Seated players ordered by slot index.
+    pub players: Vec<SessionPlayerSummary>,
+    /// Number of seated players (`0..=6`).
+    pub player_count: usize,
+    /// Maximum players allowed in this session (`1..=6`).
+    pub max_players: usize,
+    /// Current lifecycle state.
+    pub state: GameState,
+    /// `true` once this session underwent host migration.
+    pub migrated: bool,
+    /// `true` when a new player can join this session via public browsing/matchmaking.
+    pub joinable: bool,
+}
+
+/// Complete real-time lobby snapshot used by the Host UI, Worker heartbeats, and session browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LobbySnapshot {
+    /// Total online players across the entire server.
+    pub online_players: u16,
+    /// Configured total server limit (`0` = unlimited).
+    pub server_max_players: u16,
+    /// Number of active `AllDrive` sessions.
+    pub active_sessions: u16,
+    /// Connected player summaries keyed/sorted by UID.
+    pub players: Vec<ConnectedPlayerInfo>,
+    /// Active session summaries ordered by `GID`.
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Result of dispatching one incoming `Fire2` frame through [`LobbyManager`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LobbyDispatchOutcome {
+    /// Synchronous reply frame to write back to the caller.
+    pub reply: Option<Fire2Frame>,
+    /// Async notifications bound for the caller (written immediately after `reply`).
+    pub direct_notifications: Vec<Fire2Frame>,
+    /// All targeted notifications emitted during this call (already pushed to peer channels).
+    pub targeted_notifications: Vec<TargetedNotification>,
+    /// Game IDs whose host migration began during this call.
+    pub migrations_started: Vec<i64>,
+}
+
+#[derive(Debug)]
+struct OnlinePlayerRecord {
+    info: ConnectedPlayerInfo,
+    notify_tx: Option<mpsc::UnboundedSender<Fire2Frame>>,
+}
+
+/// Central multi-session lobby state coordinating all connected clients.
+#[derive(Debug)]
+pub struct LobbyManager {
+    config: LobbyConfig,
+    blaze_core: BlazeCoreRouter,
+    game_manager: GameManagerEngine,
+    bytevault: ByteVaultServerState,
+    stats_store: PlayerStatsStore,
+    profile_store: Option<LobbyProfileStore>,
+    known_profiles: BTreeMap<i64, KnownPlayerProfile>,
+    online_players: BTreeMap<i64, OnlinePlayerRecord>,
+    pending_preferences: BTreeMap<i64, SessionJoinPreference>,
+}
+
+impl LobbyManager {
+    /// Creates a new [`LobbyManager`], optionally restoring persisted profiles,
+    /// validated JPEG avatars, and `GameReporting`/`SpeedWalls` stats from `data_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Io`] if creating required persistence directories fails.
+    pub fn new(mut config: LobbyConfig, data_root: Option<&Path>) -> Result<Self, ServerError> {
+        config.game_manager.max_players_per_session = config
+            .game_manager
+            .max_players_per_session
+            .clamp(1, SESSION_MAX_PLAYERS);
+
+        let mut blaze_core = BlazeCoreRouter::new(config.blaze_core.clone());
+        let mut bytevault = ByteVaultServerState::new();
+        let (profile_store, mut known_profiles, stats_store) = if let Some(root) = data_root {
+            let store = LobbyProfileStore::from_data_root(root);
+            store.ensure_dirs()?;
+            let mut profiles = store.load_profiles();
+            let loaded_avatars = store.load_avatars_into(&mut bytevault);
+            for (uid, digest) in loaded_avatars {
+                if let Some(profile) = profiles.get_mut(&uid) {
+                    profile.avatar_sha256 = Some(digest);
+                }
+            }
+            let stats = PlayerStatsStore::open(root);
+            (Some(store), profiles, stats)
+        } else {
+            (None, BTreeMap::new(), PlayerStatsStore::new_in_memory())
+        };
+
+        for profile in known_profiles.values() {
+            let aliases = profile.persona_id.into_iter().collect();
+            blaze_core.register_player(KnownPlayer {
+                uid: profile.uid,
+                persona: profile.display_name.clone(),
+                email: rr_protocol::blaze::DEFAULT_PLAYER_EMAIL.to_owned(),
+                addr: rr_protocol::blaze::common::IpPairAddr::default(),
+                aliases,
+            });
+        }
+
+        // Remove stale digests if the backing avatar file is absent.
+        for profile in known_profiles.values_mut() {
+            if profile.avatar_sha256.is_some() && bytevault.picture(profile.uid).is_none() {
+                profile.avatar_sha256 = None;
+            }
+        }
+
+        Ok(Self {
+            game_manager: GameManagerEngine::new(config.game_manager),
+            config,
+            blaze_core,
+            bytevault,
+            stats_store,
+            profile_store,
+            known_profiles,
+            online_players: BTreeMap::new(),
+            pending_preferences: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the configured total server player cap (`0` = unlimited).
+    #[must_use]
+    pub const fn server_max_players(&self) -> u16 {
+        self.config.server_max_players
+    }
+
+    /// Returns the number of currently online players across all sessions.
+    #[must_use]
+    pub fn online_count(&self) -> u16 {
+        u16::try_from(self.online_players.len()).unwrap_or(u16::MAX)
+    }
+
+    /// Returns the number of currently active `AllDrive` sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> u16 {
+        u16::try_from(self.game_manager.games().count()).unwrap_or(u16::MAX)
+    }
+
+    /// Returns live `(online_players, active_sessions)` counts for Worker heartbeats.
+    #[must_use]
+    pub fn live_counts(&self) -> (u16, u16) {
+        (self.online_count(), self.active_session_count())
+    }
+
+    /// Checks whether a new player (or reconnecting `uid`) can enter the server
+    /// without violating `server_max_players` (`0` = unlimited).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::ServerFull`] when the server has a finite cap and is full.
+    pub fn can_accept_player(&self, uid: Option<i64>) -> Result<(), ServerError> {
+        if let Some(id) = uid
+            && self.online_players.contains_key(&id)
+        {
+            return Ok(());
+        }
+        let current = self.online_count();
+        if is_server_full(current, self.config.server_max_players) {
+            return Err(ServerError::ServerFull {
+                current,
+                max: self.config.server_max_players,
+            });
+        }
+        Ok(())
+    }
+
+    /// Sets the one-shot [`SessionJoinPreference`] consumed by `uid`'s next `startMatchmaking` call.
+    pub fn set_join_preference(&mut self, uid: i64, preference: SessionJoinPreference) {
+        if preference == SessionJoinPreference::Auto {
+            self.pending_preferences.remove(&uid);
+        } else {
+            self.pending_preferences.insert(uid, preference);
+        }
+    }
+
+    /// Returns the pending [`SessionJoinPreference`] for `uid` without consuming it.
+    #[must_use]
+    pub fn peek_join_preference(&self, uid: i64) -> SessionJoinPreference {
+        self.pending_preferences
+            .get(&uid)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Attaches or updates `iroh` transport and EA identity metadata for an online player.
+    pub fn update_peer_metadata(&mut self, uid: i64, meta: PlayerPeerMetadata) {
+        if let Some(record) = self.online_players.get_mut(&uid) {
+            if meta.ea_account_id.is_some() {
+                record.info.ea_account_id.clone_from(&meta.ea_account_id);
+            }
+            if meta.iroh_endpoint_id.is_some() {
+                record
+                    .info
+                    .iroh_endpoint_id
+                    .clone_from(&meta.iroh_endpoint_id);
+            }
+            if meta.route_mode != PeerRouteMode::Unknown {
+                record.info.route_mode = meta.route_mode;
+            }
+            if meta.peer_slot.is_some() {
+                record.info.peer_slot = meta.peer_slot;
+            }
+        }
+        if let Some(ea_id) = meta.ea_account_id
+            && let Some(profile) = self.known_profiles.get_mut(&uid)
+        {
+            profile.ea_account_id = Some(ea_id);
+            self.persist_profiles_best_effort();
+        }
+    }
+
+    /// Dispatches one incoming `Fire2` frame across `Blaze` Core, `GameManager`,
+    /// and `NFS`/`Stats`/`GameReporting` using the shared lobby state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::ServerFull`] if an excess player tries to log in when
+    /// `server_max_players > 0`, or [`ServerError::Internal`] on protocol encoding errors.
+    pub fn handle_blaze_frame(
+        &mut self,
+        session: &mut BlazeSessionState,
+        frame: &Fire2Frame,
+        notify_tx: Option<&mpsc::UnboundedSender<Fire2Frame>>,
+        now_secs: i64,
+    ) -> Result<LobbyDispatchOutcome, ServerError> {
+        // Guard logins and session resumptions against the configured finite server cap.
+        if matches!(
+            (frame.component, frame.command),
+            (COMP_AUTHENTICATION, CMD_AUTH_ORIGIN_LOGIN)
+                | (COMP_USER_SESSIONS, CMD_USER_SESSIONS_RESUME_SESSION)
+        ) {
+            self.can_accept_player(session.uid)?;
+        }
+
+        if let Some(core_outcome) = self
+            .blaze_core
+            .handle_frame(session, frame, now_secs)
+            .map_err(|err| ServerError::Internal(err.to_string()))?
+        {
+            if let Some(uid) = session.uid {
+                self.sync_authenticated_player(uid, session, notify_tx, now_secs);
+                if (frame.component, frame.command)
+                    == (COMP_USER_SESSIONS, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO)
+                {
+                    self.game_manager.update_player_addr(uid, session.addr);
+                }
+            }
+            return Ok(LobbyDispatchOutcome {
+                reply: Some(core_outcome.reply),
+                direct_notifications: core_outcome.notifications,
+                targeted_notifications: Vec::new(),
+                migrations_started: Vec::new(),
+            });
+        }
+
+        if frame.component == COMP_GAME_MANAGER {
+            return self.handle_game_manager_frame(session, frame, now_secs);
+        }
+
+        if matches!(
+            frame.component,
+            COMP_STATS | COMP_ASSOCIATION_LISTS | COMP_GAME_REPORTING | COMP_NFS
+        ) {
+            return self.handle_nfs_frame(session, frame, now_secs);
+        }
+
+        Ok(LobbyDispatchOutcome::default())
+    }
+
+    /// Removes a player from the online registry and every active session, starting
+    /// host migration when appropriate and pushing notifications to remaining peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if encoding removal/migration notifications fails.
+    pub fn disconnect_player(
+        &mut self,
+        uid: i64,
+        now_secs: i64,
+    ) -> Result<(Vec<TargetedNotification>, Vec<i64>), ServerError> {
+        self.online_players.remove(&uid);
+        self.pending_preferences.remove(&uid);
+        let (notifications, migrations_started) = self
+            .game_manager
+            .disconnect_player(uid, now_secs)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        self.refresh_player_sessions();
+        self.deliver_to_peers(&notifications, None);
+        Ok((notifications, migrations_started))
+    }
+
+    /// Advances host migration safety timers and delivers forced completions to peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if building timeout notifications fails.
+    pub fn tick_migrations(
+        &mut self,
+        now_secs: i64,
+    ) -> Result<Vec<TargetedNotification>, ServerError> {
+        let notifications = self
+            .game_manager
+            .tick_migrations(now_secs)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        self.deliver_to_peers(&notifications, None);
+        Ok(notifications)
+    }
+
+    /// Validates and persists a player's JPEG avatar, updating `ByteVault` and known profiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::InvalidConfig`] on invalid/oversized JPEG data or
+    /// [`ServerError::Io`] / [`ServerError::Internal`] on storage failure.
+    pub fn store_player_avatar(
+        &mut self,
+        uid: i64,
+        jpeg_bytes: Vec<u8>,
+    ) -> Result<String, ServerError> {
+        validate_avatar_jpeg(&jpeg_bytes)?;
+        let digest = if let Some(store) = &self.profile_store {
+            store.save_avatar(uid, &jpeg_bytes)?
+        } else {
+            super::store::sha256_hex(&jpeg_bytes)
+        };
+        self.bytevault
+            .set_picture(uid, jpeg_bytes)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+
+        if let Some(online) = self.online_players.get_mut(&uid) {
+            online.info.has_avatar = true;
+            online.info.avatar_sha256 = Some(digest.clone());
+        }
+        if let Some(profile) = self.known_profiles.get_mut(&uid) {
+            profile.avatar_sha256 = Some(digest.clone());
+        }
+        self.persist_profiles_best_effort();
+        Ok(digest)
+    }
+
+    /// Returns a cloned `ByteVault` snapshot so HTTP-over-TLS I/O never blocks the lobby mutex.
+    #[must_use]
+    pub fn bytevault_snapshot(&self) -> ByteVaultServerState {
+        self.bytevault.clone()
+    }
+
+    /// Merges any `Pictures/<uid>` uploads produced by a `ByteVault` HTTP session back into
+    /// the lobby (validating and persisting them to disk).
+    pub fn sync_bytevault_uploads(&mut self, served: &ByteVaultServerState) {
+        let mut uploaded: Vec<(i64, Vec<u8>)> = Vec::new();
+        for ((_ctx, category, record_name), record) in served.written_records() {
+            if category == PICTURES_CATEGORY
+                && let Ok(uid) = record_name.parse::<i64>()
+                && self.bytevault.picture(uid) != Some(record.body.as_slice())
+            {
+                uploaded.push((uid, record.body.clone()));
+            }
+        }
+        for (uid, bytes) in uploaded {
+            if let Err(err) = self.store_player_avatar(uid, bytes) {
+                tracing::warn!(uid, error = %err, "ignored invalid ByteVault avatar upload");
+            }
+        }
+    }
+
+    /// Returns a read-only reference to the shared [`ByteVaultServerState`].
+    #[must_use]
+    pub const fn bytevault(&self) -> &ByteVaultServerState {
+        &self.bytevault
+    }
+
+    /// Returns a read-only reference to the shared [`PlayerStatsStore`].
+    #[must_use]
+    pub const fn stats_store(&self) -> &PlayerStatsStore {
+        &self.stats_store
+    }
+
+    /// Returns a read-only reference to persisted known player profiles.
+    #[must_use]
+    pub const fn known_profiles(&self) -> &BTreeMap<i64, KnownPlayerProfile> {
+        &self.known_profiles
+    }
+
+    /// Returns a read-only reference to the underlying [`GameManagerEngine`].
+    #[must_use]
+    pub const fn game_manager(&self) -> &GameManagerEngine {
+        &self.game_manager
+    }
+
+    /// Lists all active public sessions for the in-app session browser.
+    #[must_use]
+    pub fn list_public_sessions(&self) -> Vec<SessionSummary> {
+        self.build_session_summaries(true)
+    }
+
+    /// Builds a complete real-time [`LobbySnapshot`] of players and sessions.
+    #[must_use]
+    pub fn snapshot(&self) -> LobbySnapshot {
+        let players = self
+            .online_players
+            .values()
+            .map(|r| r.info.clone())
+            .collect();
+        let sessions = self.build_session_summaries(false);
+        LobbySnapshot {
+            online_players: self.online_count(),
+            server_max_players: self.config.server_max_players,
+            active_sessions: u16::try_from(sessions.len()).unwrap_or(u16::MAX),
+            players,
+            sessions,
+        }
+    }
+
+    fn handle_game_manager_frame(
+        &mut self,
+        session: &BlazeSessionState,
+        frame: &Fire2Frame,
+        now_secs: i64,
+    ) -> Result<LobbyDispatchOutcome, ServerError> {
+        let Some(caller_uid) = session.uid else {
+            return Ok(LobbyDispatchOutcome::default());
+        };
+
+        let (reply, notifications, migrations_started) = if frame.command == CMD_START_MATCHMAKING {
+            let req = parse_start_matchmaking_request(&frame.payload)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            // One-shot preference: consumed immediately so in-game `Find new session`
+            // reverts cleanly to native `AGAM.GIDL` matchmaking.
+            let pref = self
+                .pending_preferences
+                .remove(&caller_uid)
+                .unwrap_or_default();
+            let (msid, _gid, notes) = self
+                .game_manager
+                .start_matchmaking_with_preference(caller_uid, req, pref, now_secs)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            let reply = build_start_matchmaking_reply(frame.seq, msid)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            (Some(reply), notes, Vec::new())
+        } else {
+            let outcome = self
+                .game_manager
+                .handle_frame(caller_uid, frame, now_secs)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            (
+                outcome.reply,
+                outcome.notifications,
+                outcome.migrations_started,
+            )
+        };
+
+        self.refresh_player_sessions();
+        let direct_notifications = self.deliver_to_peers(&notifications, Some(caller_uid));
+        Ok(LobbyDispatchOutcome {
+            reply,
+            direct_notifications,
+            targeted_notifications: notifications,
+            migrations_started,
+        })
+    }
+
+    fn handle_nfs_frame(
+        &mut self,
+        session: &BlazeSessionState,
+        frame: &Fire2Frame,
+        now_secs: i64,
+    ) -> Result<LobbyDispatchOutcome, ServerError> {
+        let requester_uid = session.uid.unwrap_or(0);
+        let mut allowed_uids: BTreeSet<i64> = self.online_players.keys().copied().collect();
+        allowed_uids.insert(requester_uid);
+        let ctx = AutologContext {
+            requester_uid,
+            allowed_uids,
+            ..AutologContext::default()
+        };
+        let lookup_names: BTreeMap<i64, String> = self
+            .known_profiles
+            .iter()
+            .map(|(&uid, p)| (uid, p.display_name.clone()))
+            .chain(
+                self.online_players
+                    .iter()
+                    .map(|(&uid, r)| (uid, r.info.display_name.clone())),
+            )
+            .collect();
+
+        let Some(outcome) =
+            NfsAuxiliaryRouter::handle_frame(frame, &mut self.stats_store, &ctx, now_secs, |uid| {
+                lookup_names
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Racer{uid}"))
+            })
+            .map_err(|err| ServerError::Internal(err.to_string()))?
+        else {
+            return Ok(LobbyDispatchOutcome::default());
+        };
+
+        Ok(LobbyDispatchOutcome {
+            reply: Some(outcome.reply),
+            direct_notifications: outcome.notifications,
+            targeted_notifications: Vec::new(),
+            migrations_started: Vec::new(),
+        })
+    }
+
+    fn sync_authenticated_player(
+        &mut self,
+        uid: i64,
+        session: &BlazeSessionState,
+        notify_tx: Option<&mpsc::UnboundedSender<Fire2Frame>>,
+        now_secs: i64,
+    ) {
+        let display_name = session
+            .persona
+            .clone()
+            .unwrap_or_else(|| format!("Racer{uid}"));
+        let dlc_count = session.dlc_inventory.owned().len();
+        let has_avatar = self.bytevault.picture(uid).is_some();
+        let existing_profile = self.known_profiles.get(&uid);
+        let ea_account_id = existing_profile.and_then(|p| p.ea_account_id.clone());
+        let avatar_sha256 = existing_profile.and_then(|p| p.avatar_sha256.clone());
+
+        let record = self
+            .online_players
+            .entry(uid)
+            .or_insert_with(|| OnlinePlayerRecord {
+                info: ConnectedPlayerInfo {
+                    uid,
+                    ea_account_id: ea_account_id.clone(),
+                    persona_id: session.persona_id,
+                    display_name: display_name.clone(),
+                    has_avatar,
+                    avatar_sha256: avatar_sha256.clone(),
+                    iroh_endpoint_id: None,
+                    route_mode: PeerRouteMode::Unknown,
+                    peer_slot: None,
+                    current_session_gid: None,
+                    dlc_count,
+                    connected_at_unix: now_secs,
+                },
+                notify_tx: notify_tx.cloned(),
+            });
+        record.info.display_name.clone_from(&display_name);
+        if session.persona_id.is_some() {
+            record.info.persona_id = session.persona_id;
+        }
+        record.info.has_avatar = has_avatar;
+        record.info.avatar_sha256.clone_from(&avatar_sha256);
+        record.info.dlc_count = dlc_count;
+        if let Some(tx) = notify_tx {
+            record.notify_tx = Some(tx.clone());
+        }
+
+        self.game_manager
+            .register_player(uid, display_name.clone(), session.addr);
+
+        let aliases: Vec<i64> = session.persona_id.into_iter().collect();
+        self.blaze_core.register_player(KnownPlayer {
+            uid,
+            persona: display_name.clone(),
+            email: session.email.clone(),
+            addr: session.addr,
+            aliases,
+        });
+
+        let profile = KnownPlayerProfile {
+            uid,
+            ea_account_id,
+            persona_id: session.persona_id,
+            display_name,
+            avatar_sha256,
+            dlc_count,
+            last_seen_unix: now_secs,
+        };
+        if self.known_profiles.get(&uid) != Some(&profile) {
+            self.known_profiles.insert(uid, profile);
+            self.persist_profiles_best_effort();
+        }
+    }
+
+    fn refresh_player_sessions(&mut self) {
+        for (&uid, record) in &mut self.online_players {
+            record.info.current_session_gid = self
+                .game_manager
+                .player(uid)
+                .and_then(|p| p.games.iter().copied().next());
+        }
+    }
+
+    fn deliver_to_peers(
+        &self,
+        notifications: &[TargetedNotification],
+        direct_caller_uid: Option<i64>,
+    ) -> Vec<Fire2Frame> {
+        let mut direct = Vec::new();
+        for notif in notifications {
+            if direct_caller_uid == Some(notif.recipient_uid) {
+                direct.push(notif.frame.clone());
+                continue;
+            }
+            if let Some(record) = self.online_players.get(&notif.recipient_uid)
+                && let Some(tx) = &record.notify_tx
+            {
+                let _ = tx.send(notif.frame.clone());
+            }
+        }
+        direct
+    }
+
+    fn build_session_summaries(&self, public_only: bool) -> Vec<SessionSummary> {
+        let mut out = Vec::new();
+        for game in self.game_manager.games() {
+            let is_public = game.is_public();
+            if public_only && !is_public {
+                continue;
+            }
+            let mut players: Vec<SessionPlayerSummary> = game
+                .players
+                .iter()
+                .map(|(&uid, seat)| SessionPlayerSummary {
+                    uid,
+                    display_name: self.resolve_display_name(uid),
+                    slot: seat.slot,
+                    is_host: uid == game.host_uid,
+                    state: seat.state,
+                })
+                .collect();
+            players.sort_by_key(|p| p.slot);
+            let player_count = players.len();
+            let host_online = self.online_players.contains_key(&game.host_uid);
+            let joinable = is_public
+                && host_online
+                && !game.migrated
+                && game.state.is_joinable()
+                && player_count < game.params.max_players;
+            out.push(SessionSummary {
+                gid: game.gid,
+                name: game.params.game_name.clone(),
+                is_public,
+                host_uid: game.host_uid,
+                host_name: self.resolve_display_name(game.host_uid),
+                players,
+                player_count,
+                max_players: game.params.max_players,
+                state: game.state,
+                migrated: game.migrated,
+                joinable,
+            });
+        }
+        out
+    }
+
+    fn resolve_display_name(&self, uid: i64) -> String {
+        if let Some(online) = self.online_players.get(&uid) {
+            return online.info.display_name.clone();
+        }
+        if let Some(profile) = self.known_profiles.get(&uid) {
+            return profile.display_name.clone();
+        }
+        self.game_manager
+            .player(uid)
+            .map_or_else(|| format!("Racer{uid}"), |p| p.persona.clone())
+    }
+
+    fn persist_profiles_best_effort(&self) {
+        if let Some(store) = &self.profile_store
+            && let Err(err) = store.save_profiles(&self.known_profiles)
+        {
+            tracing::warn!(error = %err, "failed to persist lobby known_players.json");
+        }
+    }
+}

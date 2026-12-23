@@ -238,6 +238,14 @@ impl ByteVaultServerState {
         &mut self.unlocks
     }
 
+    /// Returns a read-only reference to all client-written `ByteVault` records.
+    #[must_use]
+    pub const fn written_records(
+        &self,
+    ) -> &BTreeMap<(String, String, String), StoredByteVaultRecord> {
+        &self.written_records
+    }
+
     /// Handles a parsed `ByteVault` HTTP request and returns the HTTP reply.
     ///
     /// # Errors

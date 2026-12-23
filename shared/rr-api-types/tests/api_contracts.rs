@@ -5,9 +5,10 @@ use std::error::Error;
 use rr_api_types::{
     ApiError, ApiErrorCode, DEFAULT_MAX_PLAYERS, DIRECTORY_TTL_SECS, HealthResponse,
     HeartbeatRequest, HeartbeatResponse, IROH_ALPN_STR, IrohEndpointInfo, JoinPrivateRequest,
-    JoinResponse, MAX_PLAYER_NAME_LEN, PROTOCOL_VERSION, PublicServersResponse,
-    RegisterServerRequest, RegisterServerResponse, ServerEntry, ServerStatus, ServerVisibility,
-    ValidationError, WORKER_HEARTBEAT_INTERVAL_SECS, sanitize_player_name, validate_max_players,
+    JoinResponse, MAX_CONFIGURABLE_SERVER_PLAYERS, MAX_PLAYER_NAME_LEN, PROTOCOL_VERSION,
+    PublicServersResponse, RegisterServerRequest, RegisterServerResponse, SESSION_MAX_PLAYERS,
+    ServerEntry, ServerStatus, ServerVisibility, ValidationError, WORKER_HEARTBEAT_INTERVAL_SECS,
+    exceeds_server_max, is_server_full, sanitize_player_name, validate_max_players,
     validate_password, validate_relay_url, validate_server_name,
 };
 
@@ -129,6 +130,19 @@ fn directory_entries_heartbeat_and_join_roundtrip() -> TestResult {
         Err(ValidationError::CurrentPlayersExceedsMax { current: 7, max: 6 })
     );
 
+    let unlimited = ServerEntry {
+        current_players: 24,
+        max_players: DEFAULT_MAX_PLAYERS,
+        ..entry.clone()
+    };
+    assert_eq!(DEFAULT_MAX_PLAYERS, 0);
+    assert_eq!(SESSION_MAX_PLAYERS, 6);
+    unlimited.validate()?;
+    assert!(!is_server_full(24, 0));
+    assert!(!exceeds_server_max(24, 0));
+    assert!(is_server_full(6, 6));
+    assert!(exceeds_server_max(7, 6));
+
     let list = PublicServersResponse {
         servers: vec![entry.clone()],
         server_time_unix: 1_797_966_010,
@@ -148,18 +162,14 @@ fn directory_entries_heartbeat_and_join_roundtrip() -> TestResult {
     let hb_decoded: HeartbeatRequest = serde_json::from_str(&hb_json)?;
     assert_eq!(hb_decoded, heartbeat_request);
 
-    let hb_bad = HeartbeatRequest {
-        current_players: 13,
-        status: ServerStatus::Full,
+    let hb_ok_max = HeartbeatRequest {
+        current_players: MAX_CONFIGURABLE_SERVER_PLAYERS,
+        status: ServerStatus::Online,
         endpoint: None,
     };
-    assert_eq!(
-        hb_bad.validate(),
-        Err(ValidationError::CurrentPlayersExceedsMax {
-            current: 13,
-            max: 12,
-        })
-    );
+    hb_ok_max.validate()?;
+    let overflow_hb = r#"{"current_players":65536,"status":"online"}"#;
+    assert!(serde_json::from_str::<HeartbeatRequest>(overflow_hb).is_err());
 
     let heartbeat_reply = HeartbeatResponse {
         ok: true,
@@ -235,16 +245,22 @@ fn validation_bounds_and_sanitization() -> TestResult {
     );
     validate_server_name("  EU Drift Club  ")?;
 
-    assert_eq!(
-        validate_max_players(0),
-        Err(ValidationError::InvalidMaxPlayers { value: 0 })
-    );
-    assert_eq!(
-        validate_max_players(13),
-        Err(ValidationError::InvalidMaxPlayers { value: 13 })
-    );
+    assert_eq!(MAX_CONFIGURABLE_SERVER_PLAYERS, u16::MAX);
+    validate_max_players(0)?;
     validate_max_players(1)?;
-    validate_max_players(12)?;
+    validate_max_players(u16::MAX)?;
+    let overflow_reg = r#"{
+        "name": "Overflow",
+        "visibility": "public",
+        "max_players": 65536,
+        "endpoint": {
+            "endpoint_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "relay_only": false,
+            "alpn": "rivals-revive/1"
+        },
+        "protocol_version": 1
+    }"#;
+    assert!(serde_json::from_str::<RegisterServerRequest>(overflow_reg).is_err());
 
     assert_eq!(
         validate_password("123"),

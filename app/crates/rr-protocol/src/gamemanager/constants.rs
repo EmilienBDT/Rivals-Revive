@@ -63,10 +63,12 @@ pub const NOTIFY_ADMIN_LIST_CHANGE: u16 = 202;
 
 /// First dynamically allocated `Blaze` game ID.
 pub const INITIAL_GAME_ID: i64 = 0x1000_0001;
+/// Strict maximum number of players allowed per `AllDrive` session (matching official servers).
+pub const SESSION_MAX_PLAYERS: usize = 6;
 /// Default maximum players per session (including host).
-pub const DEFAULT_MAX_PLAYERS: usize = 6;
-/// Upper bound of supported players per session pending the `NFS14.exe` capacity spike.
-pub const MAX_SUPPORTED_PLAYERS: usize = 12;
+pub const DEFAULT_MAX_PLAYERS: usize = SESSION_MAX_PLAYERS;
+/// Upper bound of supported players per session (strictly 6).
+pub const MAX_SUPPORTED_PLAYERS: usize = SESSION_MAX_PLAYERS;
 /// Seconds during which a voluntarily left session is skipped by matchmaking.
 pub const REJOIN_GRACE_SECS: i64 = 60;
 /// Default safety timeout (seconds) before forcing completion of a stalled host migration.

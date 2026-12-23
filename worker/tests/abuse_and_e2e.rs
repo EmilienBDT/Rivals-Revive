@@ -193,7 +193,7 @@ fn enforces_registration_heartbeat_and_public_list_rate_limits() -> TestResult {
             &target.server_id,
             Some(&auth),
             HeartbeatRequest {
-                current_players: u8::try_from(count).unwrap_or(0),
+                current_players: u16::try_from(count).unwrap_or(0),
                 status: ServerStatus::Online,
                 endpoint: None,
             },

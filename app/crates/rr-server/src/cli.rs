@@ -22,7 +22,7 @@ Options:
   --relay-only                Suppress all direct IP transports (DERP relay only)
   --name <NAME>               Public display name (env: RR_SERVER_NAME)
   --id <OFF_ID>               Official server ID starting with 'off_' (env: RR_SERVER_ID)
-  --max-players <1..=12>      Maximum player capacity (default: 6, env: RR_MAX_PLAYERS)
+  --max-players <0..=65535>   Max server players (0 = unlimited, default: 0, env: RR_MAX_PLAYERS)
   --bind-ip <IPV4>            Local listener bind IPv4 (default: 127.0.0.1, env: RR_BIND_IP)
   --data-dir <PATH>           Persistent data directory (env: RR_DATA_DIR)
   --worker-url <HTTPS_URL>    Cloudflare Worker origin URL (env: RR_WORKER_URL)
@@ -55,8 +55,8 @@ pub struct HeadlessCliArgs {
     pub server_id: String,
     /// Public display name.
     pub server_name: String,
-    /// Maximum players (`1..=12`).
-    pub max_players: u8,
+    /// Maximum server players (`0` = unlimited across sessions; `6` max per session).
+    pub max_players: u16,
     /// Local listener bind IPv4 (defaults to `127.0.0.1`).
     pub bind_ip: Ipv4Addr,
     /// Optional custom data root directory.
@@ -88,7 +88,7 @@ impl HeadlessCliArgs {
         let mut server_name =
             env_lookup("RR_SERVER_NAME").unwrap_or_else(|| "Rivals Revive Official".to_owned());
         let mut max_players = env_lookup("RR_MAX_PLAYERS")
-            .and_then(|v| v.parse::<u8>().ok())
+            .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_MAX_PLAYERS);
         let mut bind_ip = env_lookup("RR_BIND_IP")
             .and_then(|v| v.parse::<Ipv4Addr>().ok())
@@ -110,7 +110,7 @@ impl HeadlessCliArgs {
                 "--id" => server_id = next_value(&mut iter, "--id")?,
                 "--max-players" => {
                     let raw = next_value(&mut iter, "--max-players")?;
-                    max_players = raw.parse::<u8>().map_err(|_| {
+                    max_players = raw.parse::<u16>().map_err(|_| {
                         ServerError::InvalidConfig(format!("invalid --max-players value: {raw}"))
                     })?;
                 }

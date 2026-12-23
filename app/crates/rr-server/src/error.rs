@@ -90,6 +90,14 @@ pub enum ServerError {
         /// Optional resolved blocking process info.
         blocker: Option<PortBlocker>,
     },
+    /// Server has reached its configured finite maximum player capacity.
+    #[error("server is full ({current}/{max} players)")]
+    ServerFull {
+        /// Current online player count.
+        current: u16,
+        /// Configured finite server capacity (`max > 0`).
+        max: u16,
+    },
     /// Invalid server or CLI configuration.
     #[error("invalid server configuration: {0}")]
     InvalidConfig(String),
@@ -151,6 +159,12 @@ impl ServerError {
                     hint,
                 }
             }
+            Self::ServerFull { current, max } => ErrorActionability::UserFixable {
+                remediation: UserRemediation::CheckConfiguration,
+                hint: format!(
+                    "The server is full ({current}/{max} players). Wait for a slot to open or raise max_players (0 = unlimited)."
+                ),
+            },
             Self::InvalidConfig(msg) => ErrorActionability::UserFixable {
                 remediation: UserRemediation::CheckConfiguration,
                 hint: format!("Fix the configuration and retry: {msg}"),

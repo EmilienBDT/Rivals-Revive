@@ -20,11 +20,11 @@ pub use constants::{
     NOTIFY_HOST_MIGRATION_FINISHED, NOTIFY_HOST_MIGRATION_START, NOTIFY_MATCHMAKING_FAILED,
     NOTIFY_PLATFORM_HOST_INITIALIZED, NOTIFY_PLAYER_JOIN_COMPLETED, NOTIFY_PLAYER_JOINING,
     NOTIFY_PLAYER_REMOVED, PlayerRemovedReason, PlayerState, REJOIN_GRACE_SECS,
-    SETUP_CONTEXT_CREATE_GAME, SlotType,
+    SESSION_MAX_PLAYERS, SETUP_CONTEXT_CREATE_GAME, SlotType,
 };
 pub use engine::{
     GameManagerConfig, GameManagerEngine, GameManagerOutcome, GameSession, GmPlayer, SeatedPlayer,
-    TargetedNotification,
+    SessionJoinPreference, TargetedNotification,
 };
 pub use packets::{
     AdminChangeRequest, AdvanceGameStateRequest, GameParams, GameSetupReason, GameSetupSnapshot,
