@@ -10,6 +10,7 @@ pub mod cli;
 pub mod error;
 pub mod lifecycle;
 pub mod lobby;
+pub mod moderation;
 pub mod ports;
 pub mod runtime;
 pub mod worker_sync;
@@ -21,6 +22,10 @@ pub use lobby::{
     ConnectedPlayerInfo, DEFAULT_SERVER_MAX_PLAYERS, KnownPlayerProfile, LobbyConfig,
     LobbyDispatchOutcome, LobbyManager, LobbyProfileStore, LobbySnapshot, MAX_AVATAR_BYTES,
     PeerRouteMode, PlayerPeerMetadata, SESSION_MAX_PLAYERS, SessionPlayerSummary, SessionSummary,
+};
+pub use moderation::{
+    AdmissionDecision, BANLIST_AEAD_CONTEXT, BanList, BanRecord, IROH_CLOSE_CODE_BANNED,
+    IROH_CLOSE_CODE_KICKED, MAX_MODERATION_HISTORY, ModerationActionResult, ModerationEvent,
 };
 pub use ports::{
     BoundServerAddrs, ServerPorts, check_ports_available, identify_port_blocker,

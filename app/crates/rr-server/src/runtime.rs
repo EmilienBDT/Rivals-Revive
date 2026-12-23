@@ -32,6 +32,9 @@ use tokio::time::MissedTickBehavior;
 use crate::error::{PortProtocol, ServerError};
 use crate::lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
 use crate::lobby::{LobbyConfig, LobbyManager};
+use crate::moderation::{
+    BanRecord, IROH_CLOSE_CODE_BANNED, IROH_CLOSE_CODE_KICKED, ModerationActionResult,
+};
 use crate::ports::{BoundServerAddrs, ServerPorts, check_ports_available};
 use crate::worker_sync::{
     StatsProvider, WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode,
@@ -126,6 +129,7 @@ pub struct GameServerHandle {
     iroh_node: Arc<IrohNode>,
     mesh: Arc<PeerMeshRouter>,
     lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
     shutdown_token: ShutdownToken,
     progress_tx: watch::Sender<LifecycleSnapshot>,
     listener_tasks: Vec<JoinHandle<()>>,
@@ -252,6 +256,7 @@ impl GameServerHandle {
             iroh_node,
             mesh,
             lobby,
+            counters,
             shutdown_token,
             progress_tx,
             listener_tasks,
@@ -288,6 +293,111 @@ impl GameServerHandle {
     #[must_use]
     pub fn lobby(&self) -> Arc<Mutex<LobbyManager>> {
         Arc::clone(&self.lobby)
+    }
+
+    /// Kicks an online player from `Blaze` sessions and closes their `iroh` tunnel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if `uid` is offline or encoding notifications fails.
+    pub async fn kick_player(
+        &self,
+        uid: i64,
+        reason: Option<String>,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let (result, players, sessions) = {
+            let mut mgr = self.lobby.lock().await;
+            let res = mgr.kick_player(uid, reason, now_unix_secs())?;
+            let (p, s) = mgr.live_counts();
+            (res, p, s)
+        };
+        self.counters.store(players, sessions);
+        if let Some(slot) = result.peer_slot {
+            self.mesh
+                .disconnect_peer(slot, IROH_CLOSE_CODE_KICKED, b"KICKED")
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Bans a player by EA Account ID (encrypted & persistent) and immediately closes
+    /// their `Blaze` and `iroh` connections if online.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if no EA ID can be resolved or persistence fails.
+    pub async fn ban_player(
+        &self,
+        uid: i64,
+        ea_account_id: Option<String>,
+        reason: Option<String>,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let (result, players, sessions) = {
+            let mut mgr = self.lobby.lock().await;
+            let res = mgr.ban_player(uid, ea_account_id, reason, now_unix_secs())?;
+            let (p, s) = mgr.live_counts();
+            (res, p, s)
+        };
+        self.counters.store(players, sessions);
+        if let Some(slot) = result.peer_slot {
+            self.mesh
+                .disconnect_peer(slot, IROH_CLOSE_CODE_BANNED, b"BANNED")
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Bans an EA Account ID directly (even offline) and expels any matching online player.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on invalid EA ID or persistence failure.
+    pub async fn ban_ea_account(
+        &self,
+        ea_account_id: String,
+        persona_ids: Vec<i64>,
+        display_name: String,
+        reason: Option<String>,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let (result, players, sessions) = {
+            let mut mgr = self.lobby.lock().await;
+            let res = mgr.ban_ea_account(
+                ea_account_id,
+                persona_ids,
+                display_name,
+                reason,
+                now_unix_secs(),
+            )?;
+            let (p, s) = mgr.live_counts();
+            (res, p, s)
+        };
+        self.counters.store(players, sessions);
+        if let Some(slot) = result.peer_slot {
+            self.mesh
+                .disconnect_peer(slot, IROH_CLOSE_CODE_BANNED, b"BANNED")
+                .await;
+        }
+        Ok(result)
+    }
+
+    /// Unbans an EA Account ID and updates the encrypted banlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on invalid EA ID or persistence failure.
+    pub async fn unban_ea_account(
+        &self,
+        ea_account_id: &str,
+    ) -> Result<Option<BanRecord>, ServerError> {
+        self.lobby
+            .lock()
+            .await
+            .unban_ea_account(ea_account_id, now_unix_secs())
+    }
+
+    /// Lists all active encrypted ban entries.
+    pub async fn list_bans(&self) -> Vec<BanRecord> {
+        self.lobby.lock().await.list_bans()
     }
 
     /// Gracefully stops all listeners, migration timer, active `iroh` peer demuxers,
@@ -349,13 +459,13 @@ fn init_lobby(
     core_cfg: &BlazeCoreConfig,
     paths: &AppPaths,
 ) -> Result<LobbyManager, ServerError> {
-    LobbyManager::new(
+    LobbyManager::with_app_paths(
         LobbyConfig {
             server_max_players,
             blaze_core: core_cfg.clone(),
             game_manager: GameManagerConfig::default(),
         },
-        Some(&paths.data_dir()),
+        paths,
     )
 }
 
@@ -690,6 +800,7 @@ async fn handle_blaze_or_bytevault(
     }
 
     let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<Fire2Frame>();
+    let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
     let mut session = BlazeSessionState::new(peer_ipv4(peer));
     let mut buf = first_chunk;
 
@@ -698,8 +809,13 @@ async fn handle_blaze_or_bytevault(
             buf.drain(..consumed);
             let outcome = {
                 let mut mgr = lobby.lock().await;
-                let res =
-                    mgr.handle_blaze_frame(&mut session, &frame, Some(&notify_tx), now_unix_secs());
+                let res = mgr.handle_blaze_frame_with_disconnect(
+                    &mut session,
+                    &frame,
+                    Some(&notify_tx),
+                    Some(&disconnect_tx),
+                    now_unix_secs(),
+                );
                 let (players, sessions) = mgr.live_counts();
                 counters.store(players, sessions);
                 res
@@ -720,6 +836,11 @@ async fn handle_blaze_or_bytevault(
         }
 
         tokio::select! {
+            changed = disconnect_rx.changed() => {
+                if changed.is_ok() && *disconnect_rx.borrow() {
+                    break 'conn;
+                }
+            }
             maybe_notif = notify_rx.recv() => {
                 if let Some(notif) = maybe_notif
                     && write_frame(&mut tls, &notif).await.is_err()

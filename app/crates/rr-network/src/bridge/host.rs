@@ -85,6 +85,19 @@ impl PeerMeshRouter {
         self.peers.write().await.remove(&slot);
     }
 
+    /// Removes `slot` from the mesh registry and immediately closes its `iroh` QUIC
+    /// connection with the provided application close code and reason.
+    /// Returns `true` if a peer was registered at `slot`.
+    pub async fn disconnect_peer(&self, slot: u16, close_code: u32, reason: &[u8]) -> bool {
+        let removed = self.peers.write().await.remove(&slot);
+        if let Some(conn) = removed {
+            conn.close(close_code.into(), reason);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the number of currently registered peer connections.
     pub async fn peer_count(&self) -> usize {
         self.peers.read().await.len()

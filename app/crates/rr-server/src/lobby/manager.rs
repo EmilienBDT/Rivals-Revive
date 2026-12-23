@@ -2,30 +2,36 @@
 //! `GameManager` (strictly capped at `6` players per session), `ByteVault`,
 //! `NFS`/`SpeedWalls`, per-player notification channels, and atomic local storage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use rr_api_types::{DEFAULT_MAX_PLAYERS, is_server_full};
+use rr_core::AppPaths;
 use rr_protocol::blaze::{
-    BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, CMD_AUTH_ORIGIN_LOGIN,
-    CMD_USER_SESSIONS_RESUME_SESSION, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO, COMP_AUTHENTICATION,
-    COMP_USER_SESSIONS, KnownPlayer,
+    BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, CMD_AUTH_LIST_USER_ENTITLEMENTS2,
+    CMD_AUTH_ORIGIN_LOGIN, CMD_USER_SESSIONS_RESUME_SESSION, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO,
+    COMP_AUTHENTICATION, COMP_USER_SESSIONS, KnownPlayer,
 };
 use rr_protocol::bytevault::{ByteVaultServerState, PICTURES_CATEGORY};
 use rr_protocol::fire2::Fire2Frame;
 use rr_protocol::gamemanager::{
     CMD_START_MATCHMAKING, COMP_GAME_MANAGER, GameManagerConfig, GameManagerEngine, GameState,
-    SESSION_MAX_PLAYERS as PROTOCOL_SESSION_MAX_PLAYERS, SessionJoinPreference,
-    TargetedNotification, build_start_matchmaking_reply, parse_start_matchmaking_request,
+    PlayerRemovedReason, SESSION_MAX_PLAYERS as PROTOCOL_SESSION_MAX_PLAYERS,
+    SessionJoinPreference, TargetedNotification, build_start_matchmaking_reply,
+    parse_start_matchmaking_request,
 };
 use rr_protocol::nfs::{
     AutologContext, COMP_ASSOCIATION_LISTS, COMP_GAME_REPORTING, COMP_NFS, COMP_STATS,
     NfsAuxiliaryRouter, PlayerStatsStore,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::store::{KnownPlayerProfile, LobbyProfileStore, validate_avatar_jpeg};
 use crate::error::ServerError;
+use crate::moderation::{
+    AdmissionDecision, BanList, BanRecord, MAX_MODERATION_HISTORY, ModerationActionResult,
+    ModerationEvent,
+};
 
 /// Default total server player cap (`0` = unlimited across sessions).
 pub const DEFAULT_SERVER_MAX_PLAYERS: u16 = DEFAULT_MAX_PLAYERS;
@@ -184,6 +190,7 @@ pub struct LobbyDispatchOutcome {
 struct OnlinePlayerRecord {
     info: ConnectedPlayerInfo,
     notify_tx: Option<mpsc::UnboundedSender<Fire2Frame>>,
+    disconnect_tx: Option<watch::Sender<bool>>,
 }
 
 /// Central multi-session lobby state coordinating all connected clients.
@@ -198,16 +205,44 @@ pub struct LobbyManager {
     known_profiles: BTreeMap<i64, KnownPlayerProfile>,
     online_players: BTreeMap<i64, OnlinePlayerRecord>,
     pending_preferences: BTreeMap<i64, SessionJoinPreference>,
+    ban_list: BanList,
+    moderation_history: VecDeque<ModerationEvent>,
+    moderation_tx: broadcast::Sender<ModerationEvent>,
 }
 
 impl LobbyManager {
     /// Creates a new [`LobbyManager`], optionally restoring persisted profiles,
-    /// validated JPEG avatars, and `GameReporting`/`SpeedWalls` stats from `data_root`.
+    /// validated JPEG avatars, encrypted banlist, and `GameReporting`/`SpeedWalls` stats.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError::Io`] if creating required persistence directories fails.
-    pub fn new(mut config: LobbyConfig, data_root: Option<&Path>) -> Result<Self, ServerError> {
+    /// Returns [`ServerError::Io`] or [`ServerError::Internal`] if creating required
+    /// directories or reading an existing encrypted banlist fails.
+    pub fn new(config: LobbyConfig, data_root: Option<&Path>) -> Result<Self, ServerError> {
+        let ban_list = if let Some(root) = data_root {
+            BanList::open(&AppPaths::from_root(root))?
+        } else {
+            BanList::in_memory()
+        };
+        Self::build_inner(config, data_root, ban_list)
+    }
+
+    /// Creates a [`LobbyManager`] storing profiles, avatars, stats, and encrypted
+    /// moderation banlist consistently under `paths.data_dir()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if storage initialization or banlist decryption fails.
+    pub fn with_app_paths(config: LobbyConfig, paths: &AppPaths) -> Result<Self, ServerError> {
+        let ban_list = BanList::open(paths)?;
+        Self::build_inner(config, Some(&paths.data_dir()), ban_list)
+    }
+
+    fn build_inner(
+        mut config: LobbyConfig,
+        data_root: Option<&Path>,
+        ban_list: BanList,
+    ) -> Result<Self, ServerError> {
         config.game_manager.max_players_per_session = config
             .game_manager
             .max_players_per_session
@@ -249,6 +284,7 @@ impl LobbyManager {
             }
         }
 
+        let (moderation_tx, _) = broadcast::channel(256);
         Ok(Self {
             game_manager: GameManagerEngine::new(config.game_manager),
             config,
@@ -259,6 +295,9 @@ impl LobbyManager {
             known_profiles,
             online_players: BTreeMap::new(),
             pending_preferences: BTreeMap::new(),
+            ban_list,
+            moderation_history: VecDeque::new(),
+            moderation_tx,
         })
     }
 
@@ -358,7 +397,8 @@ impl LobbyManager {
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError::ServerFull`] if an excess player tries to log in when
+    /// Returns [`ServerError::PlayerBanned`] if the client matches an active EA ban,
+    /// [`ServerError::ServerFull`] if an excess player tries to log in when
     /// `server_max_players > 0`, or [`ServerError::Internal`] on protocol encoding errors.
     pub fn handle_blaze_frame(
         &mut self,
@@ -367,12 +407,33 @@ impl LobbyManager {
         notify_tx: Option<&mpsc::UnboundedSender<Fire2Frame>>,
         now_secs: i64,
     ) -> Result<LobbyDispatchOutcome, ServerError> {
-        // Guard logins and session resumptions against the configured finite server cap.
+        self.handle_blaze_frame_with_disconnect(session, frame, notify_tx, None, now_secs)
+    }
+
+    /// Dispatches one incoming `Fire2` frame while attaching an optional forced-disconnect
+    /// signal used by kick/ban moderation actions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::PlayerBanned`] if the client matches an active EA ban,
+    /// [`ServerError::ServerFull`] if the finite server cap is reached, or
+    /// [`ServerError::Internal`] on protocol encoding errors.
+    pub fn handle_blaze_frame_with_disconnect(
+        &mut self,
+        session: &mut BlazeSessionState,
+        frame: &Fire2Frame,
+        notify_tx: Option<&mpsc::UnboundedSender<Fire2Frame>>,
+        disconnect_tx: Option<&watch::Sender<bool>>,
+        now_secs: i64,
+    ) -> Result<LobbyDispatchOutcome, ServerError> {
+        // Guard logins and session resumptions against bans and the finite server cap.
         if matches!(
             (frame.component, frame.command),
             (COMP_AUTHENTICATION, CMD_AUTH_ORIGIN_LOGIN)
                 | (COMP_USER_SESSIONS, CMD_USER_SESSIONS_RESUME_SESSION)
         ) {
+            let known_ea = session.uid.and_then(|u| self.known_ea_id_for_uid(u));
+            self.enforce_client_admission(known_ea.as_deref(), session.persona_id, now_secs)?;
             self.can_accept_player(session.uid)?;
         }
 
@@ -381,8 +442,27 @@ impl LobbyManager {
             .handle_frame(session, frame, now_secs)
             .map_err(|err| ServerError::Internal(err.to_string()))?
         {
+            if (frame.component, frame.command)
+                == (COMP_AUTHENTICATION, CMD_AUTH_LIST_USER_ENTITLEMENTS2)
+                && let Some(pid) = session.persona_id
+            {
+                let known_ea = session.uid.and_then(|u| self.known_ea_id_for_uid(u));
+                if let Err(err) =
+                    self.enforce_client_admission(known_ea.as_deref(), Some(pid), now_secs)
+                {
+                    if let Some(uid) = session.uid {
+                        let _ = self.expel_player_with_reason(
+                            uid,
+                            PlayerRemovedReason::PlayerKicked,
+                            now_secs,
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+
             if let Some(uid) = session.uid {
-                self.sync_authenticated_player(uid, session, notify_tx, now_secs);
+                self.sync_authenticated_player(uid, session, notify_tx, disconnect_tx, now_secs);
                 if (frame.component, frame.command)
                     == (COMP_USER_SESSIONS, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO)
                 {
@@ -409,6 +489,295 @@ impl LobbyManager {
         }
 
         Ok(LobbyDispatchOutcome::default())
+    }
+
+    /// Evaluates whether a connecting client presenting `ea_account_id` / `persona_id`
+    /// is allowed or banned. Records a [`ModerationEvent::BannedConnectionRejected`] event
+    /// when denied.
+    pub fn check_client_admission(
+        &mut self,
+        ea_account_id: Option<&str>,
+        persona_id: Option<i64>,
+        now_secs: i64,
+    ) -> AdmissionDecision {
+        let Some(rec) = self.ban_list.check(ea_account_id, persona_id) else {
+            return AdmissionDecision::Allowed;
+        };
+        let matched_ea_id = rec.ea_account_id.clone();
+        let reason = rec.reason.clone();
+        self.record_moderation_event(ModerationEvent::BannedConnectionRejected {
+            ea_account_id: ea_account_id.map(str::to_owned),
+            persona_id,
+            matched_ea_id: matched_ea_id.clone(),
+            at_unix: now_secs,
+        });
+        AdmissionDecision::Banned {
+            ea_account_id: matched_ea_id,
+            reason,
+        }
+    }
+
+    /// Enforces banlist admission, returning [`ServerError::PlayerBanned`] when denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::PlayerBanned`] if the client matches an active ban entry.
+    pub fn enforce_client_admission(
+        &mut self,
+        ea_account_id: Option<&str>,
+        persona_id: Option<i64>,
+        now_secs: i64,
+    ) -> Result<(), ServerError> {
+        match self.check_client_admission(ea_account_id, persona_id, now_secs) {
+            AdmissionDecision::Allowed => Ok(()),
+            AdmissionDecision::Banned {
+                ea_account_id,
+                reason,
+            } => Err(ServerError::PlayerBanned {
+                ea_account_id,
+                reason,
+            }),
+        }
+    }
+
+    /// Kicks an online player: emits `NotifyPlayerRemoved` (`4/40`, `REAS = PlayerKicked`),
+    /// signals the player's `Blaze` task to close immediately, and returns the `iroh`
+    /// `peer_slot` to disconnect from `PeerMeshRouter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::InvalidConfig`] if `uid` is not online or
+    /// [`ServerError::Internal`] if building removal/migration notifications fails.
+    pub fn kick_player(
+        &mut self,
+        uid: i64,
+        reason: Option<String>,
+        now_secs: i64,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let Some(online) = self.online_players.get(&uid).map(|r| r.info.clone()) else {
+            return Err(ServerError::InvalidConfig(format!(
+                "player {uid} is not currently online"
+            )));
+        };
+        let (notifications, migrations_started) =
+            self.expel_player_with_reason(uid, PlayerRemovedReason::PlayerKicked, now_secs)?;
+        let event = ModerationEvent::PlayerKicked {
+            uid,
+            ea_account_id: online.ea_account_id,
+            display_name: online.display_name,
+            session_gid: online.current_session_gid,
+            reason,
+            at_unix: now_secs,
+        };
+        self.record_moderation_event(event.clone());
+        Ok(ModerationActionResult {
+            kicked_uid: Some(uid),
+            peer_slot: online.peer_slot,
+            notifications,
+            migrations_started,
+            event,
+        })
+    }
+
+    /// Permanently bans a player by EA Account ID (plus associated `PersonaId`), persists
+    /// the encrypted banlist atomically, and expels the player immediately if online.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::InvalidConfig`] if no EA Account ID can be resolved or
+    /// [`ServerError::Internal`] if encryption/persistence or notification encoding fails.
+    pub fn ban_player(
+        &mut self,
+        uid: i64,
+        ea_account_id_override: Option<String>,
+        reason: Option<String>,
+        now_secs: i64,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let online_info = self.online_players.get(&uid).map(|r| r.info.clone());
+        let profile = self.known_profiles.get(&uid).cloned();
+        let ea_account_id = ea_account_id_override
+            .or_else(|| online_info.as_ref().and_then(|i| i.ea_account_id.clone()))
+            .or_else(|| profile.as_ref().and_then(|p| p.ea_account_id.clone()))
+            .ok_or_else(|| {
+                ServerError::InvalidConfig(format!(
+                    "cannot ban player {uid}: EA Account ID is unknown"
+                ))
+            })?;
+
+        let mut persona_ids = Vec::new();
+        if let Some(pid) = online_info.as_ref().and_then(|i| i.persona_id) {
+            persona_ids.push(pid);
+        }
+        if let Some(pid) = profile.as_ref().and_then(|p| p.persona_id) {
+            persona_ids.push(pid);
+        }
+        let display_name = online_info
+            .as_ref()
+            .map(|i| i.display_name.clone())
+            .or_else(|| profile.map(|p| p.display_name))
+            .unwrap_or_else(|| format!("Racer{uid}"));
+        let session_gid = online_info.as_ref().and_then(|i| i.current_session_gid);
+        let peer_slot = online_info.as_ref().and_then(|i| i.peer_slot);
+
+        let stored = self.ban_list.ban(BanRecord {
+            ea_account_id,
+            persona_ids,
+            last_display_name: display_name.clone(),
+            reason: reason.clone(),
+            banned_at_unix: now_secs,
+        })?;
+
+        let (notifications, migrations_started, kicked_uid) = if online_info.is_some() {
+            let (notes, migs) =
+                self.expel_player_with_reason(uid, PlayerRemovedReason::PlayerKicked, now_secs)?;
+            (notes, migs, Some(uid))
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+
+        let event = ModerationEvent::PlayerBanned {
+            uid: kicked_uid,
+            ea_account_id: stored.ea_account_id,
+            persona_ids: stored.persona_ids,
+            display_name,
+            session_gid,
+            reason,
+            at_unix: now_secs,
+        };
+        self.record_moderation_event(event.clone());
+        Ok(ModerationActionResult {
+            kicked_uid,
+            peer_slot,
+            notifications,
+            migrations_started,
+            event,
+        })
+    }
+
+    /// Bans an EA Account ID directly (even when offline) and expels any matching online player.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::InvalidConfig`] on invalid EA ID or [`ServerError::Internal`]
+    /// on encrypted storage or notification errors.
+    pub fn ban_ea_account(
+        &mut self,
+        ea_account_id: String,
+        persona_ids: Vec<i64>,
+        display_name: String,
+        reason: Option<String>,
+        now_secs: i64,
+    ) -> Result<ModerationActionResult, ServerError> {
+        let stored = self.ban_list.ban(BanRecord {
+            ea_account_id,
+            persona_ids,
+            last_display_name: display_name,
+            reason: reason.clone(),
+            banned_at_unix: now_secs,
+        })?;
+
+        let matching_uid = self
+            .online_players
+            .iter()
+            .find(|(_, rec)| {
+                self.ban_list
+                    .check(rec.info.ea_account_id.as_deref(), rec.info.persona_id)
+                    .is_some()
+            })
+            .map(|(&uid, _)| uid);
+
+        let (kicked_uid, peer_slot, session_gid, notifications, migrations_started) =
+            if let Some(uid) = matching_uid {
+                let info = self.online_players.get(&uid).map(|r| r.info.clone());
+                let (notes, migs) = self.expel_player_with_reason(
+                    uid,
+                    PlayerRemovedReason::PlayerKicked,
+                    now_secs,
+                )?;
+                (
+                    Some(uid),
+                    info.as_ref().and_then(|i| i.peer_slot),
+                    info.as_ref().and_then(|i| i.current_session_gid),
+                    notes,
+                    migs,
+                )
+            } else {
+                (None, None, None, Vec::new(), Vec::new())
+            };
+
+        let event = ModerationEvent::PlayerBanned {
+            uid: kicked_uid,
+            ea_account_id: stored.ea_account_id,
+            persona_ids: stored.persona_ids,
+            display_name: stored.last_display_name,
+            session_gid,
+            reason,
+            at_unix: now_secs,
+        };
+        self.record_moderation_event(event.clone());
+        Ok(ModerationActionResult {
+            kicked_uid,
+            peer_slot,
+            notifications,
+            migrations_started,
+            event,
+        })
+    }
+
+    /// Removes an EA Account ID from the encrypted banlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::InvalidConfig`] on invalid EA ID or [`ServerError::Internal`]
+    /// if updating the encrypted banlist fails.
+    pub fn unban_ea_account(
+        &mut self,
+        ea_account_id: &str,
+        now_secs: i64,
+    ) -> Result<Option<BanRecord>, ServerError> {
+        let removed = self.ban_list.unban(ea_account_id)?;
+        if let Some(rec) = &removed {
+            self.record_moderation_event(ModerationEvent::PlayerUnbanned {
+                ea_account_id: rec.ea_account_id.clone(),
+                display_name: rec.last_display_name.clone(),
+                at_unix: now_secs,
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Returns all currently banned EA Account records.
+    #[must_use]
+    pub fn list_bans(&self) -> Vec<BanRecord> {
+        self.ban_list.list()
+    }
+
+    /// Checks without recording an audit event whether `ea_account_id` or `persona_id` is banned.
+    #[must_use]
+    pub fn is_banned(
+        &self,
+        ea_account_id: Option<&str>,
+        persona_id: Option<i64>,
+    ) -> Option<BanRecord> {
+        self.ban_list.check(ea_account_id, persona_id).cloned()
+    }
+
+    /// Returns the encrypted banlist path when backed by disk storage.
+    #[must_use]
+    pub fn banlist_path(&self) -> Option<&Path> {
+        self.ban_list.file_path()
+    }
+
+    /// Returns a snapshot of recent moderation events in chronological order.
+    #[must_use]
+    pub fn moderation_history(&self) -> Vec<ModerationEvent> {
+        self.moderation_history.iter().cloned().collect()
+    }
+
+    /// Subscribes to live moderation events (`Kick`, `Ban`, `Unban`, `BannedConnectionRejected`).
+    #[must_use]
+    pub fn subscribe_moderation_events(&self) -> broadcast::Receiver<ModerationEvent> {
+        self.moderation_tx.subscribe()
     }
 
     /// Removes a player from the online registry and every active session, starting
@@ -653,6 +1022,7 @@ impl LobbyManager {
         uid: i64,
         session: &BlazeSessionState,
         notify_tx: Option<&mpsc::UnboundedSender<Fire2Frame>>,
+        disconnect_tx: Option<&watch::Sender<bool>>,
         now_secs: i64,
     ) {
         let display_name = session
@@ -684,6 +1054,7 @@ impl LobbyManager {
                     connected_at_unix: now_secs,
                 },
                 notify_tx: notify_tx.cloned(),
+                disconnect_tx: disconnect_tx.cloned(),
             });
         record.info.display_name.clone_from(&display_name);
         if session.persona_id.is_some() {
@@ -694,6 +1065,9 @@ impl LobbyManager {
         record.info.dlc_count = dlc_count;
         if let Some(tx) = notify_tx {
             record.notify_tx = Some(tx.clone());
+        }
+        if let Some(tx) = disconnect_tx {
+            record.disconnect_tx = Some(tx.clone());
         }
 
         self.game_manager
@@ -813,5 +1187,66 @@ impl LobbyManager {
         {
             tracing::warn!(error = %err, "failed to persist lobby known_players.json");
         }
+    }
+
+    fn known_ea_id_for_uid(&self, uid: i64) -> Option<String> {
+        self.online_players
+            .get(&uid)
+            .and_then(|r| r.info.ea_account_id.clone())
+            .or_else(|| {
+                self.known_profiles
+                    .get(&uid)
+                    .and_then(|p| p.ea_account_id.clone())
+            })
+    }
+
+    fn expel_player_with_reason(
+        &mut self,
+        uid: i64,
+        reason: PlayerRemovedReason,
+        now_secs: i64,
+    ) -> Result<(Vec<TargetedNotification>, Vec<i64>), ServerError> {
+        let disconnect_tx = self
+            .online_players
+            .remove(&uid)
+            .and_then(|r| r.disconnect_tx);
+        self.pending_preferences.remove(&uid);
+
+        let gids: Vec<i64> = self
+            .game_manager
+            .player(uid)
+            .map(|p| p.games.iter().copied().collect())
+            .unwrap_or_default();
+
+        let mut notifications = Vec::new();
+        let mut migrations_started = Vec::new();
+        for gid in gids {
+            let (notes, migs) = self
+                .game_manager
+                .remove_player(gid, uid, reason, now_secs)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            notifications.extend(notes);
+            migrations_started.extend(migs);
+        }
+        // Mark the underlying GmPlayer offline now that all sessions used the explicit reason.
+        let _ = self
+            .game_manager
+            .disconnect_player(uid, now_secs)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+
+        self.refresh_player_sessions();
+        self.deliver_to_peers(&notifications, None);
+        if let Some(tx) = disconnect_tx {
+            let _ = tx.send(true);
+        }
+        Ok((notifications, migrations_started))
+    }
+
+    fn record_moderation_event(&mut self, event: ModerationEvent) {
+        if self.moderation_history.len() >= MAX_MODERATION_HISTORY {
+            let _ = self.moderation_history.pop_front();
+        }
+        self.moderation_history.push_back(event.clone());
+        let _ = self.moderation_tx.send(event);
     }
 }

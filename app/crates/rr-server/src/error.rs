@@ -98,6 +98,14 @@ pub enum ServerError {
         /// Configured finite server capacity (`max > 0`).
         max: u16,
     },
+    /// Connecting or authenticating client matches a persistent EA Account ban entry.
+    #[error("player is banned from this server (EA ID: {ea_account_id})")]
+    PlayerBanned {
+        /// Matched banned EA Account ID.
+        ea_account_id: String,
+        /// Optional moderation reason stored with the ban record.
+        reason: Option<String>,
+    },
     /// Invalid server or CLI configuration.
     #[error("invalid server configuration: {0}")]
     InvalidConfig(String),
@@ -165,6 +173,27 @@ impl ServerError {
                     "The server is full ({current}/{max} players). Wait for a slot to open or raise max_players (0 = unlimited)."
                 ),
             },
+            Self::PlayerBanned {
+                ea_account_id,
+                reason,
+            } => {
+                let hint = reason.as_deref().map_or_else(
+                    || {
+                        format!(
+                            "Blocked / Banned: EA account {ea_account_id} is banned from this server."
+                        )
+                    },
+                    |r| {
+                        format!(
+                            "Blocked / Banned: EA account {ea_account_id} is banned from this server ({r})."
+                        )
+                    },
+                );
+                ErrorActionability::UserFixable {
+                    remediation: UserRemediation::CheckConfiguration,
+                    hint,
+                }
+            }
             Self::InvalidConfig(msg) => ErrorActionability::UserFixable {
                 remediation: UserRemediation::CheckConfiguration,
                 hint: format!("Fix the configuration and retry: {msg}"),
