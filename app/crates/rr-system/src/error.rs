@@ -1,0 +1,85 @@
+//! Typed OS integration errors with clear user-facing remediation summaries.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// Error returned by Windows/OS integration utilities (`hosts`, firewall, DNS).
+#[derive(Debug, Error)]
+pub enum SystemError {
+    /// Operation requires administrator privileges.
+    #[error("administrator privileges required to {action}")]
+    ElevationRequired {
+        /// Human-readable description of the blocked action.
+        action: String,
+    },
+    /// Rejected hostname or `hosts` entry due to anti-injection validation.
+    #[error("invalid hosts entry: {0}")]
+    InvalidHostEntry(String),
+    /// Filesystem failure while reading, backing up, or writing the `hosts` file.
+    #[error("hosts file I/O error at {path}: {source}")]
+    HostsIo {
+        /// Target path involved in the operation.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Post-write inspection did not confirm the expected redirection state.
+    #[error("hosts redirection verification failed: {0}")]
+    HostsVerificationFailed(String),
+    /// Flushing the OS DNS resolver cache failed.
+    #[error("DNS cache flush failed: {0}")]
+    DnsFlushFailed(String),
+    /// Windows Defender Firewall COM automation failed.
+    #[error("Windows Defender Firewall COM error: {0}")]
+    FirewallCom(String),
+    /// Feature is unavailable on the current operating system.
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(String),
+    /// Unexpected internal failure.
+    #[error("internal system error: {0}")]
+    Internal(String),
+}
+
+impl SystemError {
+    /// Returns `true` when the user can resolve the issue from the desktop UI or OS settings
+    /// (e.g. restarting as Administrator, unlocking `hosts`, adjusting security software).
+    #[must_use]
+    pub const fn is_user_fixable(&self) -> bool {
+        matches!(
+            self,
+            Self::ElevationRequired { .. }
+                | Self::InvalidHostEntry(_)
+                | Self::HostsIo { .. }
+                | Self::HostsVerificationFailed(_)
+                | Self::DnsFlushFailed(_)
+        )
+    }
+
+    /// Returns a concise, secret-free remediation message suitable for UI banners.
+    #[must_use]
+    pub fn user_summary(&self) -> String {
+        match self {
+            Self::ElevationRequired { action } => format!(
+                "Administrator rights are required to {action}. Relaunch Rivals Revive as Administrator and retry."
+            ),
+            Self::InvalidHostEntry(msg)
+            | Self::HostsVerificationFailed(msg)
+            | Self::UnsupportedPlatform(msg)
+            | Self::Internal(msg) => msg.clone(),
+            Self::HostsIo { path, source } => {
+                if source.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!(
+                        "Permission denied accessing '{}'. Run Rivals Revive as Administrator or check whether security software locks the hosts file.",
+                        path.display()
+                    )
+                } else {
+                    format!("Could not update '{}': {source}.", path.display())
+                }
+            }
+            Self::DnsFlushFailed(msg) => format!("Failed to flush DNS cache: {msg}"),
+            Self::FirewallCom(msg) => format!("Windows Defender Firewall error: {msg}"),
+        }
+    }
+}
