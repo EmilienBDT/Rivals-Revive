@@ -35,6 +35,16 @@ fn matches_all_v1_directory_routes_and_disambiguates_private_join() -> TestResul
             server_id: "srv-alpha_01".to_owned(),
         }
     );
+    assert_eq!(
+        match_route("POST", "/api/v1/official/heartbeat")?,
+        RouteTarget::OfficialHeartbeat
+    );
+    assert_eq!(
+        match_route("DELETE", "/api/v1/official/servers/off_eu_main")?,
+        RouteTarget::OfficialDeregister {
+            server_id: "off_eu_main".to_owned(),
+        }
+    );
     Ok(())
 }
 
@@ -66,6 +76,18 @@ fn normalizes_trailing_slash_and_rejects_wrong_method_unknown_or_bad_id() {
         match_route("GET", "/api/v1/servers/srv-1"),
         Err(WorkerError::MethodNotAllowed(
             "method GET not allowed for /api/v1/servers/srv-1".to_owned()
+        ))
+    );
+    assert_eq!(
+        match_route("GET", "/api/v1/official/heartbeat"),
+        Err(WorkerError::MethodNotAllowed(
+            "method GET not allowed for /api/v1/official/heartbeat".to_owned()
+        ))
+    );
+    assert_eq!(
+        match_route("POST", "/api/v1/official/servers/off_eu_main"),
+        Err(WorkerError::MethodNotAllowed(
+            "method POST not allowed for /api/v1/official/servers/off_eu_main".to_owned()
         ))
     );
 

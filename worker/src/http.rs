@@ -172,6 +172,13 @@ pub enum RouteTarget {
         /// Validated server identifier extracted from the path.
         server_id: String,
     },
+    /// `POST /api/v1/official/heartbeat`.
+    OfficialHeartbeat,
+    /// `DELETE /api/v1/official/servers/{id}`.
+    OfficialDeregister {
+        /// Validated official server identifier extracted from the path.
+        server_id: String,
+    },
 }
 
 /// Validates the optional `x-rivals-protocol-version` header against [`PROTOCOL_VERSION`].
@@ -244,11 +251,29 @@ pub fn match_route(method: &str, path: &str) -> Result<RouteTarget, WorkerError>
                 Err(method_not_allowed(&upper_method, normalized_path))
             }
         }
+        "/api/v1/official/heartbeat" => {
+            if upper_method == "POST" {
+                Ok(RouteTarget::OfficialHeartbeat)
+            } else {
+                Err(method_not_allowed(&upper_method, normalized_path))
+            }
+        }
         other => match_dynamic_server_route(&upper_method, other),
     }
 }
 
 fn match_dynamic_server_route(method: &str, path: &str) -> Result<RouteTarget, WorkerError> {
+    if let Some(rest) = path.strip_prefix("/api/v1/official/servers/") {
+        if rest.contains('/') {
+            return Err(WorkerError::NotFound(format!("route not found: {path}")));
+        }
+        if method != "DELETE" {
+            return Err(method_not_allowed(method, path));
+        }
+        let server_id = validate_server_id(rest)?;
+        return Ok(RouteTarget::OfficialDeregister { server_id });
+    }
+
     let Some(rest) = path.strip_prefix("/api/v1/servers/") else {
         return Err(WorkerError::NotFound(format!("route not found: {path}")));
     };

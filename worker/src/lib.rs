@@ -9,19 +9,27 @@ pub mod directory;
 pub mod http;
 pub mod public_servers;
 
-use rr_api_types::{HealthResponse, HeartbeatRequest, JoinPrivateRequest, RegisterServerRequest};
+use rr_api_types::{
+    HealthResponse, HeartbeatRequest, JoinPrivateRequest, PublicServersResponse,
+    RegisterServerRequest,
+};
 use serde_json::json;
 use worker::{Context, Date, Env, Request, Response, Result, event};
 
-use crate::auth::extract_client_ip;
+use crate::auth::{extract_bearer_token, extract_client_ip, verify_official_token};
 use crate::directory::{CloudflareKvStore, DirectoryService};
 use crate::http::{
     PROTOCOL_VERSION_HEADER, RouteTarget, WorkerError, error_response, json_response, match_route,
     read_json_body, validate_protocol_header,
 };
+use crate::public_servers::{
+    OfficialHeartbeatRequest, fetch_official_public_servers, forward_official_deregister,
+    forward_official_heartbeat, merge_with_community_servers,
+};
 
 const SERVERS_KV_BINDING: &str = "SERVERS_KV";
 const HOST_TOKEN_SECRET_BINDING: &str = "HOST_TOKEN_SECRET";
+const OFFICIAL_HOST_TOKEN_BINDING: &str = "OFFICIAL_HOST_TOKEN";
 
 /// Main HTTP entrypoint for the Cloudflare Worker.
 ///
@@ -53,6 +61,19 @@ async fn dispatch(req: &mut Request, env: &Env) -> Result<Response> {
         return json_response(200, &HealthResponse::ok());
     }
 
+    let now_unix = Date::now().as_millis() / 1_000;
+    let auth_header = req.headers().get("authorization")?;
+
+    if matches!(
+        route,
+        RouteTarget::OfficialHeartbeat | RouteTarget::OfficialDeregister { .. }
+    ) {
+        return match dispatch_official(req, env, route, auth_header.as_deref()).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => error_response(&err),
+        };
+    }
+
     let kv = match env.kv(SERVERS_KV_BINDING) {
         Ok(kv) => kv,
         Err(err) => {
@@ -67,15 +88,14 @@ async fn dispatch(req: &mut Request, env: &Env) -> Result<Response> {
         .ok()
         .map(|s| s.to_string());
     let service = DirectoryService::new(&store, secret.as_deref());
-    let now_unix = Date::now().as_millis() / 1_000;
     let client_ip = extract_client_ip(
         req.headers().get("cf-connecting-ip")?.as_deref(),
         req.headers().get("x-forwarded-for")?.as_deref(),
     );
-    let auth_header = req.headers().get("authorization")?;
 
     match dispatch_directory(
         req,
+        env,
         &service,
         route,
         &client_ip,
@@ -89,8 +109,42 @@ async fn dispatch(req: &mut Request, env: &Env) -> Result<Response> {
     }
 }
 
+async fn dispatch_official(
+    req: &mut Request,
+    env: &Env,
+    route: RouteTarget,
+    auth_header: Option<&str>,
+) -> std::result::Result<Response, WorkerError> {
+    let expected = env
+        .secret(OFFICIAL_HOST_TOKEN_BINDING)
+        .map(|s| s.to_string())
+        .map_err(|err| {
+            WorkerError::Internal(format!(
+                "missing secret binding {OFFICIAL_HOST_TOKEN_BINDING}: {err}"
+            ))
+        })?;
+    let presented = extract_bearer_token(auth_header)?;
+    verify_official_token(presented, &expected)?;
+
+    match route {
+        RouteTarget::OfficialHeartbeat => {
+            let payload: OfficialHeartbeatRequest = read_json_body(req).await?;
+            payload.validate()?;
+            let body = forward_official_heartbeat(env, &payload).await?;
+            json_response(200, &body).map_err(|err| WorkerError::Internal(err.to_string()))
+        }
+        RouteTarget::OfficialDeregister { server_id } => {
+            forward_official_deregister(env, &server_id).await?;
+            json_response(200, &json!({ "ok": true }))
+                .map_err(|err| WorkerError::Internal(err.to_string()))
+        }
+        _ => Err(WorkerError::NotFound("route not found".to_owned())),
+    }
+}
+
 async fn dispatch_directory(
     req: &mut Request,
+    env: &Env,
     service: &DirectoryService<'_, CloudflareKvStore<'_>>,
     route: RouteTarget,
     client_ip: &str,
@@ -98,10 +152,13 @@ async fn dispatch_directory(
     now_unix: u64,
 ) -> std::result::Result<Response, WorkerError> {
     match route {
-        RouteTarget::Health => json_response(200, &HealthResponse::ok())
-            .map_err(|err| WorkerError::Internal(err.to_string())),
         RouteTarget::ListPublicServers => {
-            let body = service.list_public_servers(client_ip, now_unix).await?;
+            let community = service.list_public_servers(client_ip, now_unix).await?;
+            let official = fetch_official_public_servers(env).await?;
+            let body = PublicServersResponse {
+                servers: merge_with_community_servers(official, community.servers),
+                server_time_unix: now_unix,
+            };
             json_response(200, &body).map_err(|err| WorkerError::Internal(err.to_string()))
         }
         RouteTarget::RegisterServer => {
@@ -132,5 +189,6 @@ async fn dispatch_directory(
             json_response(200, &json!({ "ok": true }))
                 .map_err(|err| WorkerError::Internal(err.to_string()))
         }
+        _ => Err(WorkerError::NotFound("route not found".to_owned())),
     }
 }
