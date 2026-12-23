@@ -7,10 +7,21 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
+reqwest.workspace = true
 rr-api-types.workspace = true
 rr-core.workspace = true
 rr-network.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rr-protocol.workspace = true
+rr-server.workspace = true
 
 [lints]
 workspace = true

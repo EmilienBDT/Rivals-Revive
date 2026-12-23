@@ -1,5 +1,24 @@
-//! HTTPS client for the Cloudflare Worker directory (1-minute refresh and
-//! heartbeat cycle) and authenticated host handshake over `iroh`.
+//! HTTPS client for the Cloudflare Worker directory (`60s` refresh and
+//! heartbeat cycle), authenticated host handshake over `iroh`, and in-app
+//! session browser control RPCs.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod session;
+pub mod worker_client;
+
+pub use error::ClientError;
+pub use session::{
+    ClientConnectionState, ClientIdentity, ConnectedHostSession, DEFAULT_CONTROL_RPC_TIMEOUT,
+    HostConnectConfig,
+};
+pub use worker_client::{
+    DEFAULT_DIRECTORY_REFRESH_INTERVAL, DEFAULT_WORKER_TIMEOUT, HostDirectoryHeartbeat,
+    HostStatusProvider, PROTOCOL_VERSION_HEADER, PublicDirectoryMonitor,
+    PublicDirectoryMonitorConfig, PublicDirectorySnapshot, PublicServerListing, WorkerClient,
+    WorkerClientConfig,
+};
 
 #[cfg(test)]
 mod tests {

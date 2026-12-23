@@ -25,7 +25,7 @@ use crate::paths::AppPaths;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Default Cloudflare Worker base URL used by the directory client.
-pub const DEFAULT_WORKER_URL: &str = "https://api.rivals-revive.workers.dev";
+pub const DEFAULT_WORKER_URL: &str = "https://rivals-revive-directory.ebonightfr.workers.dev";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

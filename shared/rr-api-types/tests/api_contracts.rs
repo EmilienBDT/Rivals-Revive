@@ -3,13 +3,15 @@
 use std::error::Error;
 
 use rr_api_types::{
-    ApiError, ApiErrorCode, DEFAULT_MAX_PLAYERS, DIRECTORY_TTL_SECS, HealthResponse,
-    HeartbeatRequest, HeartbeatResponse, IROH_ALPN_STR, IrohEndpointInfo, JoinPrivateRequest,
-    JoinResponse, MAX_CONFIGURABLE_SERVER_PLAYERS, MAX_PLAYER_NAME_LEN, PROTOCOL_VERSION,
+    ApiError, ApiErrorCode, ClientHandshakePayload, ControlRequest, ControlResponse,
+    DEFAULT_MAX_PLAYERS, DIRECTORY_TTL_SECS, HealthResponse, HeartbeatRequest, HeartbeatResponse,
+    IROH_ALPN_STR, IrohEndpointInfo, JoinPrivateRequest, JoinResponse,
+    MAX_CONFIGURABLE_SERVER_PLAYERS, MAX_HANDSHAKE_DLCS, MAX_PLAYER_NAME_LEN, PROTOCOL_VERSION,
     PublicServersResponse, RegisterServerRequest, RegisterServerResponse, SESSION_MAX_PLAYERS,
     ServerEntry, ServerStatus, ServerVisibility, ValidationError, WORKER_HEARTBEAT_INTERVAL_SECS,
-    exceeds_server_max, is_server_full, sanitize_player_name, validate_max_players,
-    validate_password, validate_relay_url, validate_server_name,
+    WireSessionPlayer, WireSessionPreference, WireSessionSummary, exceeds_server_max,
+    is_server_full, sanitize_player_name, validate_max_players, validate_password,
+    validate_relay_url, validate_server_name,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -307,5 +309,114 @@ fn validation_bounds_and_sanitization() -> TestResult {
         sanitize_player_name("   "),
         Err(ValidationError::InvalidPlayerName)
     );
+    Ok(())
+}
+
+#[test]
+fn control_rpc_roundtrip_validation_and_debug_redaction() -> TestResult {
+    let raw_avatar = "SUPER_SECRET_BASE64_AVATAR_MARKER".to_string();
+    let payload = ClientHandshakePayload {
+        protocol_version: PROTOCOL_VERSION,
+        ea_account_id: Some("EA_USER_123".to_string()),
+        persona_id: Some(42_001),
+        display_name: "EBONIGHTfr".to_string(),
+        avatar_base64: Some(raw_avatar.clone()),
+        installed_dlcs: vec!["DLC_1".to_string(), "DLC_2".to_string()],
+    };
+    payload.validate()?;
+
+    let debug = format!("{payload:?}");
+    assert!(!debug.contains(&raw_avatar));
+    assert!(debug.contains("avatar_base64_len"));
+
+    let mut bad_proto = payload.clone();
+    bad_proto.protocol_version = PROTOCOL_VERSION + 9;
+    assert_eq!(
+        bad_proto.validate(),
+        Err(ValidationError::UnsupportedProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            got: PROTOCOL_VERSION + 9,
+        })
+    );
+
+    let mut too_many_dlcs = payload.clone();
+    too_many_dlcs.installed_dlcs = (0..=MAX_HANDSHAKE_DLCS).map(|i| format!("D{i}")).collect();
+    assert!(too_many_dlcs.validate().is_err());
+
+    let reqs = [
+        ControlRequest::Handshake(payload),
+        ControlRequest::ListSessions,
+        ControlRequest::SetJoinPreference {
+            persona_id: Some(42_001),
+            preference: WireSessionPreference::JoinSession { gid: 1001 },
+        },
+        ControlRequest::SetJoinPreference {
+            persona_id: None,
+            preference: WireSessionPreference::CreateNewPrivate,
+        },
+    ];
+    for req in reqs {
+        let json = serde_json::to_string(&req)?;
+        let decoded: ControlRequest = serde_json::from_str(&json)?;
+        assert_eq!(decoded, req);
+    }
+
+    let summary = WireSessionSummary {
+        gid: 1001,
+        name: "Redview Public #1".to_string(),
+        is_public: true,
+        host_uid: 10,
+        host_name: "Host".to_string(),
+        players: vec![WireSessionPlayer {
+            uid: 10,
+            display_name: "Host".to_string(),
+            slot: 0,
+            is_host: true,
+        }],
+        player_count: 1,
+        max_players: usize::from(SESSION_MAX_PLAYERS),
+        migrated: false,
+        joinable: true,
+    };
+
+    let resps = [
+        ControlResponse::HandshakeAllowed {
+            server_name: "Test".to_string(),
+            assigned_uid: Some(42_001),
+            peer_slot: 1,
+            online_players: 1,
+            max_players: DEFAULT_MAX_PLAYERS,
+            active_sessions: 1,
+            sessions: vec![summary.clone()],
+            avatar_accepted: true,
+        },
+        ControlResponse::Banned {
+            ea_account_id: "EA_BANNED".to_string(),
+            reason: Some("cheating".to_string()),
+        },
+        ControlResponse::ServerFull { current: 6, max: 6 },
+        ControlResponse::ProtocolMismatch {
+            expected: PROTOCOL_VERSION,
+            got: 99,
+        },
+        ControlResponse::SessionsList {
+            online_players: 1,
+            max_players: 0,
+            active_sessions: 1,
+            sessions: vec![summary],
+        },
+        ControlResponse::JoinPreferenceAck {
+            ok: true,
+            preference: WireSessionPreference::CreateNewPublic,
+        },
+        ControlResponse::Error {
+            message: "bad request".to_string(),
+        },
+    ];
+    for resp in resps {
+        let json = serde_json::to_string(&resp)?;
+        let decoded: ControlResponse = serde_json::from_str(&json)?;
+        assert_eq!(decoded, resp);
+    }
     Ok(())
 }

@@ -4,10 +4,15 @@
 //! dependencies) so it compiles identically on Windows, Linux, and
 //! `wasm32-unknown-unknown` (Cloudflare Workers).
 
+pub mod control;
 pub mod error;
 pub mod server;
 pub mod validation;
 
+pub use control::{
+    ClientHandshakePayload, ControlRequest, ControlResponse, MAX_CONTROL_RPC_BYTES, MAX_DLC_ID_LEN,
+    MAX_HANDSHAKE_DLCS, WireSessionPlayer, WireSessionPreference, WireSessionSummary,
+};
 pub use error::{ApiError, ApiErrorCode, ValidationError};
 pub use server::{
     HealthResponse, HeartbeatRequest, HeartbeatResponse, IrohEndpointInfo, JoinPrivateRequest,

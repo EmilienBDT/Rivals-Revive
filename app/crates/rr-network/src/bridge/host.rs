@@ -2,7 +2,9 @@
 //! listeners and routing unreliable gameplay `UDP 3659` datagrams across the peer mesh.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +15,60 @@ use tokio::task::JoinHandle;
 
 use super::mux::{
     BROADCAST_SLOT, GameplayDatagram, HOST_SLOT, MAX_QOS_DGRAM_BYTES, TunnelChannel,
-    pump_tcp_and_quic, read_framed_datagram, read_stream_header, write_framed_datagram,
+    pump_tcp_and_quic, read_framed_datagram, read_framed_message, read_stream_header,
+    write_framed_datagram, write_framed_message,
 };
 use crate::endpoint::IrohNode;
 use crate::error::NetworkError;
+use crate::route::{RouteKind, classify_connection_route};
+
+/// Authenticated peer context passed to a [`ControlRpcHandler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerControlContext {
+    /// Logical mesh peer slot assigned to this `iroh` connection.
+    pub peer_slot: u16,
+    /// Hex-encoded Ed25519 `iroh` `EndpointId` of the remote peer.
+    pub remote_endpoint_id: String,
+    /// Observed route kind (`DirectP2p`, `DerpRelay`, or `Unknown`).
+    pub route_kind: RouteKind,
+}
+
+/// Response returned by a [`ControlRpcHandler`] for one `TunnelChannel::ControlRpc` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRpcOutcome {
+    /// Serialized reply payload written back on the control stream.
+    pub response: Vec<u8>,
+    /// Optional `(close_code, reason)` instructing the demux to close the peer's
+    /// `iroh` connection right after delivering `response`.
+    pub close_connection: Option<(u32, Vec<u8>)>,
+}
+
+impl ControlRpcOutcome {
+    /// Replies with `response` and keeps the `iroh` connection open.
+    #[must_use]
+    pub const fn reply(response: Vec<u8>) -> Self {
+        Self {
+            response,
+            close_connection: None,
+        }
+    }
+
+    /// Replies with `response` and then closes the `iroh` connection with `close_code`.
+    #[must_use]
+    pub fn reply_and_close(response: Vec<u8>, close_code: u32, reason: impl Into<Vec<u8>>) -> Self {
+        Self {
+            response,
+            close_connection: Some((close_code, reason.into())),
+        }
+    }
+}
+
+/// Boxed future returned by [`ControlRpcHandler`].
+pub type ControlRpcFuture = Pin<Box<dyn Future<Output = ControlRpcOutcome> + Send>>;
+
+/// Async callback handling incoming `TunnelChannel::ControlRpc` requests on the host.
+pub type ControlRpcHandler =
+    Arc<dyn Fn(PeerControlContext, Vec<u8>) -> ControlRpcFuture + Send + Sync>;
 
 /// Upstream local `rr-server` socket addresses targeted by [`HostConnectionDemux`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +249,23 @@ impl HostConnectionDemux {
         config: HostDemuxConfig,
         mesh: Arc<PeerMeshRouter>,
     ) -> Result<Self, NetworkError> {
+        Self::spawn_for_peer_with_control(peer_slot, conn, config, mesh, None).await
+    }
+
+    /// Registers `conn` under `peer_slot` in `mesh` and spawns stream, optional
+    /// control-RPC, and datagram demultiplexing tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::BindFailed`] if binding the optional local gameplay
+    /// forwarding socket fails.
+    pub async fn spawn_for_peer_with_control(
+        peer_slot: u16,
+        conn: Connection,
+        config: HostDemuxConfig,
+        mesh: Arc<PeerMeshRouter>,
+        control_handler: Option<ControlRpcHandler>,
+    ) -> Result<Self, NetworkError> {
         let host_udp = if config.targets.gameplay_udp.is_some() {
             let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
             let sock = UdpSocket::bind(addr)
@@ -211,7 +280,15 @@ impl HostConnectionDemux {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let permits = Arc::new(Semaphore::new(config.max_concurrent_streams.max(1)));
 
-        let stream_task = spawn_stream_demux(conn.clone(), config, permits, shutdown_rx.clone());
+        let stream_task = spawn_stream_demux(
+            peer_slot,
+            conn.clone(),
+            config,
+            permits,
+            Arc::clone(&mesh),
+            control_handler,
+            shutdown_rx.clone(),
+        );
         let dgram_task = spawn_datagram_demux(
             peer_slot,
             conn,
@@ -240,9 +317,12 @@ impl HostConnectionDemux {
 }
 
 fn spawn_stream_demux(
+    peer_slot: u16,
     conn: Connection,
     config: HostDemuxConfig,
     permits: Arc<Semaphore>,
+    mesh: Arc<PeerMeshRouter>,
+    control_handler: Option<ControlRpcHandler>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -258,10 +338,13 @@ fn spawn_stream_demux(
                         tracing::warn!("host demux stream limit reached; dropping stream");
                         continue;
                     };
+                    let conn_c = conn.clone();
+                    let mesh_c = Arc::clone(&mesh);
+                    let handler_c = control_handler.clone();
                     children.retain(|h| !h.is_finished());
                     children.push(tokio::spawn(async move {
                         let _permit = permit;
-                        handle_stream(send, recv, config).await;
+                        handle_stream(peer_slot, conn_c, send, recv, config, mesh_c, handler_c).await;
                     }));
                 }
             }
@@ -272,7 +355,15 @@ fn spawn_stream_demux(
     })
 }
 
-async fn handle_stream(mut send: SendStream, mut recv: RecvStream, config: HostDemuxConfig) {
+async fn handle_stream(
+    peer_slot: u16,
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    config: HostDemuxConfig,
+    mesh: Arc<PeerMeshRouter>,
+    control_handler: Option<ControlRpcHandler>,
+) {
     let Ok(header) = read_stream_header(&mut recv).await else {
         return;
     };
@@ -305,6 +396,40 @@ async fn handle_stream(mut send: SendStream, mut recv: RecvStream, config: HostD
             }
             let _ = send.finish();
         }
+        TunnelChannel::ControlRpc => {
+            handle_control_rpc_stream(peer_slot, conn, send, recv, mesh, control_handler).await;
+        }
+    }
+}
+
+async fn handle_control_rpc_stream(
+    peer_slot: u16,
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    mesh: Arc<PeerMeshRouter>,
+    control_handler: Option<ControlRpcHandler>,
+) {
+    let Some(handler) = control_handler else {
+        let _ = send.finish();
+        return;
+    };
+    let Ok(Some(payload)) = read_framed_message(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let ctx = PeerControlContext {
+        peer_slot,
+        remote_endpoint_id: conn.remote_id().to_string(),
+        route_kind: classify_connection_route(&conn).kind,
+    };
+    let outcome = handler(ctx, payload).await;
+    let _ = write_framed_message(&mut send, &outcome.response).await;
+    let _ = send.finish();
+    if let Some((code, reason)) = outcome.close_connection {
+        let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+        mesh.unregister_peer(peer_slot).await;
+        conn.close(code.into(), &reason);
     }
 }
 

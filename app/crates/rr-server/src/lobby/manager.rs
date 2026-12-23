@@ -188,6 +188,70 @@ pub struct LobbyDispatchOutcome {
     pub migrations_started: Vec<i64>,
 }
 
+/// Authenticated pre-`Blaze` identity payload supplied during the encrypted `iroh` handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreBlazeHandshakeInput {
+    /// Optional EA Account identifier used for persistent server bans.
+    pub ea_account_id: Option<String>,
+    /// Optional `PersonaId` / career save identifier.
+    pub persona_id: Option<i64>,
+    /// Custom or default player display name.
+    pub display_name: String,
+    /// Optional raw JPEG avatar bytes to validate and persist in `ByteVault`.
+    pub avatar_bytes: Option<Vec<u8>>,
+    /// Official DLC identifiers installed on the client.
+    pub installed_dlcs: Vec<String>,
+    /// Hex-encoded `iroh` `EndpointId` of the connecting peer.
+    pub iroh_endpoint_id: String,
+    /// Observed transport path classification.
+    pub route_mode: PeerRouteMode,
+    /// Assigned logical peer slot in `PeerMeshRouter`.
+    pub peer_slot: u16,
+}
+
+/// Outcome of evaluating a client's pre-`Blaze` encrypted `iroh` handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeAdmission {
+    /// Client passed ban and capacity checks and may launch the loopback bridge.
+    Allowed {
+        /// Optional echoed `PersonaId` / assigned UID.
+        assigned_uid: Option<i64>,
+        /// `true` when an uploaded avatar was validated and stored.
+        avatar_accepted: bool,
+        /// Current online player count across the server.
+        online_players: u16,
+        /// Configured total server limit (`0` = unlimited).
+        max_players: u16,
+        /// Number of active `AllDrive` sessions.
+        active_sessions: u16,
+        /// Active public sessions visible in the in-app session browser.
+        public_sessions: Vec<SessionSummary>,
+    },
+    /// Client matches an active persistent ban entry.
+    Banned {
+        /// Matched EA account identifier.
+        ea_account_id: String,
+        /// Optional moderation reason supplied by the host.
+        reason: Option<String>,
+    },
+    /// Server reached its finite maximum player cap.
+    ServerFull {
+        /// Current online player count.
+        current: u16,
+        /// Finite maximum player cap.
+        max: u16,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StoredHandshakeMeta {
+    ea_account_id: Option<String>,
+    iroh_endpoint_id: String,
+    route_mode: PeerRouteMode,
+    peer_slot: u16,
+    dlc_count: usize,
+}
+
 #[derive(Debug)]
 struct OnlinePlayerRecord {
     info: ConnectedPlayerInfo,
@@ -207,6 +271,8 @@ pub struct LobbyManager {
     known_profiles: BTreeMap<i64, KnownPlayerProfile>,
     online_players: BTreeMap<i64, OnlinePlayerRecord>,
     pending_preferences: BTreeMap<i64, SessionJoinPreference>,
+    pending_handshakes_by_persona: BTreeMap<i64, StoredHandshakeMeta>,
+    peer_slot_identities: BTreeMap<u16, Option<i64>>,
     ban_list: BanList,
     moderation_history: VecDeque<ModerationEvent>,
     moderation_tx: broadcast::Sender<ModerationEvent>,
@@ -298,6 +364,8 @@ impl LobbyManager {
             known_profiles,
             online_players: BTreeMap::new(),
             pending_preferences: BTreeMap::new(),
+            pending_handshakes_by_persona: BTreeMap::new(),
+            peer_slot_identities: BTreeMap::new(),
             ban_list,
             moderation_history: VecDeque::new(),
             moderation_tx,
@@ -355,6 +423,133 @@ impl LobbyManager {
             });
         }
         Ok(())
+    }
+
+    /// Evaluates a pre-`Blaze` encrypted `iroh` client handshake, persisting optional
+    /// identity, DLC count, and JPEG avatar metadata when allowed.
+    pub fn apply_client_handshake(
+        &mut self,
+        input: PreBlazeHandshakeInput,
+        now_secs: i64,
+    ) -> HandshakeAdmission {
+        if let AdmissionDecision::Banned {
+            ea_account_id,
+            reason,
+        } =
+            self.check_client_admission(input.ea_account_id.as_deref(), input.persona_id, now_secs)
+        {
+            return HandshakeAdmission::Banned {
+                ea_account_id,
+                reason,
+            };
+        }
+        if let Err(ServerError::ServerFull { current, max }) =
+            self.can_accept_player(input.persona_id)
+        {
+            return HandshakeAdmission::ServerFull { current, max };
+        }
+
+        let display_name = rr_api_types::sanitize_player_name(&input.display_name)
+            .unwrap_or_else(|_| "Racer".to_owned());
+        let dlc_count = input.installed_dlcs.len();
+        self.peer_slot_identities
+            .insert(input.peer_slot, input.persona_id);
+
+        let mut avatar_accepted = false;
+        if let Some(uid) = input.persona_id {
+            if let Some(bytes) = input.avatar_bytes {
+                match self.store_player_avatar(uid, bytes) {
+                    Ok(_) => avatar_accepted = true,
+                    Err(err) => {
+                        tracing::warn!(uid, error = %err, "rejected invalid handshake avatar");
+                    }
+                }
+            }
+            self.record_handshake_profile(
+                uid,
+                input.ea_account_id.as_deref(),
+                display_name,
+                dlc_count,
+                now_secs,
+            );
+            self.pending_handshakes_by_persona.insert(
+                uid,
+                StoredHandshakeMeta {
+                    ea_account_id: input.ea_account_id.clone(),
+                    iroh_endpoint_id: input.iroh_endpoint_id.clone(),
+                    route_mode: input.route_mode,
+                    peer_slot: input.peer_slot,
+                    dlc_count,
+                },
+            );
+            self.update_peer_metadata(
+                uid,
+                PlayerPeerMetadata {
+                    ea_account_id: input.ea_account_id,
+                    iroh_endpoint_id: Some(input.iroh_endpoint_id),
+                    route_mode: input.route_mode,
+                    peer_slot: Some(input.peer_slot),
+                },
+            );
+        }
+
+        HandshakeAdmission::Allowed {
+            assigned_uid: input.persona_id,
+            avatar_accepted,
+            online_players: self.online_count(),
+            max_players: self.config.server_max_players,
+            active_sessions: self.active_session_count(),
+            public_sessions: self.list_public_sessions(),
+        }
+    }
+
+    fn record_handshake_profile(
+        &mut self,
+        uid: i64,
+        ea_account_id: Option<&str>,
+        display_name: String,
+        dlc_count: usize,
+        now_secs: i64,
+    ) {
+        let entry = self
+            .known_profiles
+            .entry(uid)
+            .or_insert_with(|| KnownPlayerProfile {
+                uid,
+                ea_account_id: ea_account_id.map(str::to_owned),
+                persona_id: Some(uid),
+                display_name: display_name.clone(),
+                avatar_sha256: None,
+                dlc_count,
+                last_seen_unix: now_secs,
+            });
+        if let Some(ea_id) = ea_account_id {
+            entry.ea_account_id = Some(ea_id.to_owned());
+        }
+        entry.persona_id = Some(uid);
+        entry.display_name = display_name;
+        entry.dlc_count = dlc_count;
+        entry.last_seen_unix = now_secs;
+        self.persist_profiles_best_effort();
+    }
+
+    /// Sets the one-shot [`SessionJoinPreference`] for the identity associated with
+    /// `persona_id` (falling back to the identity recorded for `peer_slot` during handshake).
+    /// Returns `true` when a target identity was resolved.
+    pub fn set_join_preference_for_peer(
+        &mut self,
+        peer_slot: u16,
+        persona_id: Option<i64>,
+        preference: SessionJoinPreference,
+    ) -> bool {
+        let target =
+            persona_id.or_else(|| self.peer_slot_identities.get(&peer_slot).copied().flatten());
+        if let Some(uid) = target {
+            self.set_join_preference(uid, preference);
+            true
+        } else {
+            false
+        }
     }
 
     /// Sets the one-shot [`SessionJoinPreference`] consumed by `uid`'s next `startMatchmaking` call.
@@ -963,6 +1158,11 @@ impl LobbyManager {
             let pref = self
                 .pending_preferences
                 .remove(&caller_uid)
+                .or_else(|| {
+                    session
+                        .persona_id
+                        .and_then(|pid| self.pending_preferences.remove(&pid))
+                })
                 .unwrap_or_default();
             let (msid, _gid, notes) = self
                 .game_manager
@@ -1039,6 +1239,24 @@ impl LobbyManager {
         })
     }
 
+    fn take_handshake_meta_and_avatar(
+        &mut self,
+        uid: i64,
+        persona_id: Option<i64>,
+    ) -> Option<StoredHandshakeMeta> {
+        if let Some(pid) = persona_id
+            && pid != uid
+            && self.bytevault.picture(uid).is_none()
+            && let Some(bytes) = self.bytevault.picture(pid).map(<[u8]>::to_vec)
+        {
+            let _ = self.store_player_avatar(uid, bytes);
+        }
+        self.pending_handshakes_by_persona
+            .get(&uid)
+            .or_else(|| persona_id.and_then(|pid| self.pending_handshakes_by_persona.get(&pid)))
+            .cloned()
+    }
+
     fn sync_authenticated_player(
         &mut self,
         uid: i64,
@@ -1047,14 +1265,23 @@ impl LobbyManager {
         disconnect_tx: Option<&watch::Sender<bool>>,
         now_secs: i64,
     ) {
+        let handshake_meta = self.take_handshake_meta_and_avatar(uid, session.persona_id);
+
         let display_name = session
             .persona
             .clone()
             .unwrap_or_else(|| format!("Racer{uid}"));
-        let dlc_count = session.dlc_inventory.owned().len();
+        let dlc_count = handshake_meta
+            .as_ref()
+            .map_or(session.dlc_inventory.owned().len(), |m| {
+                m.dlc_count.max(session.dlc_inventory.owned().len())
+            });
         let has_avatar = self.bytevault.picture(uid).is_some();
         let existing_profile = self.known_profiles.get(&uid);
-        let ea_account_id = existing_profile.and_then(|p| p.ea_account_id.clone());
+        let ea_account_id = handshake_meta
+            .as_ref()
+            .and_then(|m| m.ea_account_id.clone())
+            .or_else(|| existing_profile.and_then(|p| p.ea_account_id.clone()));
         let avatar_sha256 = existing_profile.and_then(|p| p.avatar_sha256.clone());
 
         let is_new_online = !self.online_players.contains_key(&uid);
@@ -1069,9 +1296,11 @@ impl LobbyManager {
                     display_name: display_name.clone(),
                     has_avatar,
                     avatar_sha256: avatar_sha256.clone(),
-                    iroh_endpoint_id: None,
-                    route_mode: PeerRouteMode::Unknown,
-                    peer_slot: None,
+                    iroh_endpoint_id: handshake_meta.as_ref().map(|m| m.iroh_endpoint_id.clone()),
+                    route_mode: handshake_meta
+                        .as_ref()
+                        .map_or(PeerRouteMode::Unknown, |m| m.route_mode),
+                    peer_slot: handshake_meta.as_ref().map(|m| m.peer_slot),
                     current_session_gid: None,
                     dlc_count,
                     connected_at_unix: now_secs,
@@ -1082,6 +1311,14 @@ impl LobbyManager {
         record.info.display_name.clone_from(&display_name);
         if session.persona_id.is_some() {
             record.info.persona_id = session.persona_id;
+        }
+        if let Some(meta) = &handshake_meta {
+            if meta.ea_account_id.is_some() {
+                record.info.ea_account_id.clone_from(&meta.ea_account_id);
+            }
+            record.info.iroh_endpoint_id = Some(meta.iroh_endpoint_id.clone());
+            record.info.route_mode = meta.route_mode;
+            record.info.peer_slot = Some(meta.peer_slot);
         }
         record.info.has_avatar = has_avatar;
         record.info.avatar_sha256.clone_from(&avatar_sha256);

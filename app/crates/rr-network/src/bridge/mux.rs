@@ -13,6 +13,8 @@ pub const MUX_STREAM_VERSION: u8 = 1;
 pub const STREAM_HEADER_LEN: usize = 4;
 /// Maximum payload bytes accepted in a framed `QoS` UDP relay message.
 pub const MAX_QOS_DGRAM_BYTES: usize = 4096;
+/// Maximum payload bytes accepted in a framed control-plane RPC message.
+pub const MAX_CONTROL_RPC_BYTES: usize = rr_api_types::MAX_CONTROL_RPC_BYTES;
 
 /// Magic byte identifying Rivals Revive gameplay `QUIC` datagrams.
 pub const DGRAM_MAGIC: u8 = 0x52; // 'R'
@@ -41,6 +43,8 @@ pub enum TunnelChannel {
     QosUdpSecondary = 5,
     /// Lightweight control-plane latency ping echo stream.
     ControlPing = 6,
+    /// Authenticated client <-> host control-plane RPC stream.
+    ControlRpc = 7,
 }
 
 impl TunnelChannel {
@@ -63,6 +67,7 @@ impl TunnelChannel {
             4 => Ok(Self::QosUdpPrimary),
             5 => Ok(Self::QosUdpSecondary),
             6 => Ok(Self::ControlPing),
+            7 => Ok(Self::ControlRpc),
             other => Err(NetworkError::Stream(format!(
                 "unknown tunnel channel id {other}"
             ))),
@@ -187,6 +192,65 @@ pub async fn read_framed_datagram(recv: &mut RecvStream) -> Result<Option<Vec<u8
     recv.read_exact(&mut payload)
         .await
         .map_err(|err| NetworkError::Stream(format!("failed to read QoS payload: {err}")))?;
+    Ok(Some(payload))
+}
+
+/// Writes one length-prefixed (`u32` BE) control RPC payload onto a reliable `QUIC` stream.
+///
+/// # Errors
+///
+/// Returns [`NetworkError::DatagramTooLarge`] if `payload` exceeds [`MAX_CONTROL_RPC_BYTES`],
+/// or [`NetworkError::Stream`] on I/O failure.
+pub async fn write_framed_message(
+    send: &mut SendStream,
+    payload: &[u8],
+) -> Result<(), NetworkError> {
+    if payload.len() > MAX_CONTROL_RPC_BYTES {
+        return Err(NetworkError::DatagramTooLarge {
+            len: payload.len(),
+            max: MAX_CONTROL_RPC_BYTES,
+        });
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| NetworkError::Stream("control RPC length overflow".to_owned()))?;
+    send.write_all(&len.to_be_bytes()).await.map_err(|err| {
+        NetworkError::Stream(format!("failed to write control RPC length: {err}"))
+    })?;
+    send.write_all(payload).await.map_err(|err| {
+        NetworkError::Stream(format!("failed to write control RPC payload: {err}"))
+    })?;
+    Ok(())
+}
+
+/// Reads one length-prefixed (`u32` BE) control RPC payload from a reliable `QUIC` stream.
+/// Returns `Ok(None)` on clean EOF before the length prefix.
+///
+/// # Errors
+///
+/// Returns [`NetworkError::DatagramTooLarge`] or [`NetworkError::Stream`] on malformed input.
+pub async fn read_framed_message(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, NetworkError> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(err) => {
+            return Err(NetworkError::Stream(format!(
+                "failed to read control RPC length: {err}"
+            )));
+        }
+    }
+    let len = usize::try_from(u32::from_be_bytes(len_buf))
+        .map_err(|_| NetworkError::Stream("control RPC length exceeds usize".to_owned()))?;
+    if len > MAX_CONTROL_RPC_BYTES {
+        return Err(NetworkError::DatagramTooLarge {
+            len,
+            max: MAX_CONTROL_RPC_BYTES,
+        });
+    }
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await.map_err(|err| {
+        NetworkError::Stream(format!("failed to read control RPC payload: {err}"))
+    })?;
     Ok(Some(payload))
 }
 

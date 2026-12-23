@@ -11,6 +11,7 @@ name = "rr-server"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 reqwest.workspace = true
 rr-api-types.workspace = true
 rr-core.workspace = true

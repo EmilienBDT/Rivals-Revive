@@ -2562,10 +2562,19 @@ dependencies = [
 name = "rr-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "reqwest",
  "rr-api-types",
  "rr-core",
  "rr-network",
+ "rr-protocol",
+ "rr-server",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2640,6 +2649,7 @@ dependencies = [
 name = "rr-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "reqwest",
  "rr-api-types",
  "rr-core",

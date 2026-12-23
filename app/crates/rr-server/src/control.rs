@@ -1,0 +1,261 @@
+//! Host-side `TunnelChannel::ControlRpc` dispatcher handling encrypted client
+//! handshakes, in-app session browser queries, and one-shot `SessionJoinPreference`
+//! submissions over `iroh`.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rr_api_types::{
+    ControlRequest, ControlResponse, PROTOCOL_VERSION, WireSessionPlayer, WireSessionPreference,
+    WireSessionSummary,
+};
+use rr_network::{ControlRpcHandler, ControlRpcOutcome, PeerControlContext, RouteKind};
+use rr_protocol::gamemanager::SessionJoinPreference;
+use tokio::sync::Mutex;
+
+use crate::lobby::{
+    HandshakeAdmission, LobbyManager, MAX_AVATAR_BYTES, PeerRouteMode, PreBlazeHandshakeInput,
+    SessionSummary,
+};
+use crate::moderation::IROH_CLOSE_CODE_BANNED;
+
+/// Application close code emitted when a connecting client is rejected because the server is full.
+pub const IROH_CLOSE_CODE_SERVER_FULL: u32 = 4002;
+/// Application close code emitted when a connecting client advertises an unsupported protocol version.
+pub const IROH_CLOSE_CODE_PROTOCOL_MISMATCH: u32 = 4004;
+
+const MAX_AVATAR_BASE64_LEN: usize = (MAX_AVATAR_BYTES * 4) / 3 + 16;
+
+/// Builds the host [`ControlRpcHandler`] bound to `server_name` and the shared [`LobbyManager`].
+#[must_use]
+pub fn build_control_rpc_handler(
+    server_name: String,
+    lobby: Arc<Mutex<LobbyManager>>,
+) -> ControlRpcHandler {
+    Arc::new(move |ctx: PeerControlContext, raw_payload: Vec<u8>| {
+        let server_name = server_name.clone();
+        let lobby = Arc::clone(&lobby);
+        Box::pin(async move {
+            let req: ControlRequest = match serde_json::from_slice(&raw_payload) {
+                Ok(req) => req,
+                Err(err) => {
+                    return encode_reply(&ControlResponse::Error {
+                        message: format!("invalid control RPC payload: {err}"),
+                    });
+                }
+            };
+            dispatch_request(&server_name, &lobby, ctx, req).await
+        })
+    })
+}
+
+async fn dispatch_request(
+    server_name: &str,
+    lobby: &Arc<Mutex<LobbyManager>>,
+    ctx: PeerControlContext,
+    req: ControlRequest,
+) -> ControlRpcOutcome {
+    match req {
+        ControlRequest::Handshake(payload) => {
+            handle_handshake(server_name, lobby, ctx, payload).await
+        }
+        ControlRequest::ListSessions => handle_list_sessions(lobby).await,
+        ControlRequest::SetJoinPreference {
+            persona_id,
+            preference,
+        } => handle_set_preference(lobby, ctx.peer_slot, persona_id, preference).await,
+    }
+}
+
+async fn handle_handshake(
+    server_name: &str,
+    lobby: &Arc<Mutex<LobbyManager>>,
+    ctx: PeerControlContext,
+    payload: rr_api_types::ClientHandshakePayload,
+) -> ControlRpcOutcome {
+    if payload.protocol_version != PROTOCOL_VERSION {
+        return encode_reply_and_close(
+            &ControlResponse::ProtocolMismatch {
+                expected: PROTOCOL_VERSION,
+                got: payload.protocol_version,
+            },
+            IROH_CLOSE_CODE_PROTOCOL_MISMATCH,
+            b"PROTOCOL_MISMATCH",
+        );
+    }
+    if let Err(err) = payload.validate() {
+        return encode_reply(&ControlResponse::Error {
+            message: err.to_string(),
+        });
+    }
+
+    let avatar_bytes = decode_optional_avatar(payload.avatar_base64.as_deref());
+    let input = PreBlazeHandshakeInput {
+        ea_account_id: payload.ea_account_id,
+        persona_id: payload.persona_id,
+        display_name: payload.display_name,
+        avatar_bytes,
+        installed_dlcs: payload.installed_dlcs,
+        iroh_endpoint_id: ctx.remote_endpoint_id,
+        route_mode: route_kind_to_peer_mode(ctx.route_kind),
+        peer_slot: ctx.peer_slot,
+    };
+
+    let admission = lobby
+        .lock()
+        .await
+        .apply_client_handshake(input, now_unix_secs());
+    match admission {
+        HandshakeAdmission::Allowed {
+            assigned_uid,
+            avatar_accepted,
+            online_players,
+            max_players,
+            active_sessions,
+            public_sessions,
+        } => encode_reply(&ControlResponse::HandshakeAllowed {
+            server_name: server_name.to_owned(),
+            assigned_uid,
+            peer_slot: ctx.peer_slot,
+            online_players,
+            max_players,
+            active_sessions,
+            sessions: public_sessions
+                .iter()
+                .map(session_summary_to_wire)
+                .collect(),
+            avatar_accepted,
+        }),
+        HandshakeAdmission::Banned {
+            ea_account_id,
+            reason,
+        } => encode_reply_and_close(
+            &ControlResponse::Banned {
+                ea_account_id,
+                reason,
+            },
+            IROH_CLOSE_CODE_BANNED,
+            b"BANNED",
+        ),
+        HandshakeAdmission::ServerFull { current, max } => encode_reply_and_close(
+            &ControlResponse::ServerFull { current, max },
+            IROH_CLOSE_CODE_SERVER_FULL,
+            b"SERVER_FULL",
+        ),
+    }
+}
+
+async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOutcome {
+    let (online_players, max_players, active_sessions, public_sessions) = {
+        let mgr = lobby.lock().await;
+        (
+            mgr.online_count(),
+            mgr.server_max_players(),
+            mgr.active_session_count(),
+            mgr.list_public_sessions(),
+        )
+    };
+    encode_reply(&ControlResponse::SessionsList {
+        online_players,
+        max_players,
+        active_sessions,
+        sessions: public_sessions
+            .iter()
+            .map(session_summary_to_wire)
+            .collect(),
+    })
+}
+
+async fn handle_set_preference(
+    lobby: &Arc<Mutex<LobbyManager>>,
+    peer_slot: u16,
+    persona_id: Option<i64>,
+    preference: WireSessionPreference,
+) -> ControlRpcOutcome {
+    let ok = lobby.lock().await.set_join_preference_for_peer(
+        peer_slot,
+        persona_id,
+        wire_pref_to_protocol(preference),
+    );
+    encode_reply(&ControlResponse::JoinPreferenceAck { ok, preference })
+}
+
+/// Converts a server [`SessionSummary`] into its serializable [`WireSessionSummary`].
+#[must_use]
+pub fn session_summary_to_wire(summary: &SessionSummary) -> WireSessionSummary {
+    WireSessionSummary {
+        gid: summary.gid,
+        name: summary.name.clone(),
+        is_public: summary.is_public,
+        host_uid: summary.host_uid,
+        host_name: summary.host_name.clone(),
+        players: summary
+            .players
+            .iter()
+            .map(|p| WireSessionPlayer {
+                uid: p.uid,
+                display_name: p.display_name.clone(),
+                slot: p.slot,
+                is_host: p.is_host,
+            })
+            .collect(),
+        player_count: summary.player_count,
+        max_players: summary.max_players,
+        migrated: summary.migrated,
+        joinable: summary.joinable,
+    }
+}
+
+/// Converts a wire [`WireSessionPreference`] into the protocol [`SessionJoinPreference`].
+#[must_use]
+pub const fn wire_pref_to_protocol(pref: WireSessionPreference) -> SessionJoinPreference {
+    match pref {
+        WireSessionPreference::Auto => SessionJoinPreference::Auto,
+        WireSessionPreference::JoinSession { gid } => SessionJoinPreference::JoinSession(gid),
+        WireSessionPreference::CreateNewPublic => SessionJoinPreference::CreateNewPublic,
+        WireSessionPreference::CreateNewPrivate => SessionJoinPreference::CreateNewPrivate,
+    }
+}
+
+const fn route_kind_to_peer_mode(kind: RouteKind) -> PeerRouteMode {
+    match kind {
+        RouteKind::DirectP2p => PeerRouteMode::DirectP2p,
+        RouteKind::RelayDerp => PeerRouteMode::DerpRelay,
+        RouteKind::Unknown => PeerRouteMode::Unknown,
+    }
+}
+
+fn decode_optional_avatar(encoded: Option<&str>) -> Option<Vec<u8>> {
+    let raw = encoded?.trim();
+    if raw.is_empty() || raw.len() > MAX_AVATAR_BASE64_LEN {
+        return None;
+    }
+    BASE64_STANDARD.decode(raw).ok()
+}
+
+fn encode_reply(resp: &ControlResponse) -> ControlRpcOutcome {
+    let bytes = serde_json::to_vec(resp).unwrap_or_else(|_| {
+        br#"{"type":"error","message":"response serialization failed"}"#.to_vec()
+    });
+    ControlRpcOutcome::reply(bytes)
+}
+
+fn encode_reply_and_close(
+    resp: &ControlResponse,
+    close_code: u32,
+    reason: &[u8],
+) -> ControlRpcOutcome {
+    let bytes = serde_json::to_vec(resp).unwrap_or_else(|_| {
+        br#"{"type":"error","message":"response serialization failed"}"#.to_vec()
+    });
+    ControlRpcOutcome::reply_and_close(bytes, close_code, reason)
+}
+
+fn now_unix_secs() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}

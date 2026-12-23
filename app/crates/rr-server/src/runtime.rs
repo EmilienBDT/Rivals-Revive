@@ -14,8 +14,8 @@ use rr_api_types::{
 };
 use rr_core::{AppPaths, LogBuffer};
 use rr_network::{
-    HostConnectionDemux, HostDemuxConfig, HostPingConfig, HostPingMonitor, IrohNode,
-    IrohNodeConfig, PeerMeshRouter, load_or_generate_secret_key, probe_endpoint_addr,
+    ControlRpcHandler, HostConnectionDemux, HostDemuxConfig, HostPingConfig, HostPingMonitor,
+    IrohNode, IrohNodeConfig, PeerMeshRouter, load_or_generate_secret_key, probe_endpoint_addr,
 };
 use rr_protocol::blaze::{BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, RedirectorConfig};
 use rr_protocol::bytevault::{is_http_prefix, serve_bytevault_tls_connection};
@@ -29,6 +29,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::control::build_control_rpc_handler;
 use crate::error::{PortProtocol, ServerError};
 use crate::lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
 use crate::lobby::{LobbyConfig, LobbyManager};
@@ -219,6 +220,7 @@ impl GameServerHandle {
         let listener_tasks = spawn_protocol_tasks(
             bound_sockets,
             core_cfg,
+            server_name.clone(),
             Arc::clone(&identity),
             Arc::clone(&iroh_node),
             Arc::clone(&mesh),
@@ -873,6 +875,7 @@ async fn start_worker_sync(
 fn spawn_protocol_tasks(
     sockets: BoundSockets,
     core_cfg: BlazeCoreConfig,
+    server_name: String,
     identity: Arc<ServerIdentity>,
     iroh_node: Arc<IrohNode>,
     mesh: Arc<PeerMeshRouter>,
@@ -886,6 +889,7 @@ fn spawn_protocol_tasks(
         port: sockets.addrs.qos_udp_primary.port(),
         ..QosConfig::default()
     };
+    let control_handler = build_control_rpc_handler(server_name, Arc::clone(&lobby));
 
     let redir_task = spawn_redirector_loop(
         sockets.redirector_tcp,
@@ -908,6 +912,7 @@ fn spawn_protocol_tasks(
         iroh_node,
         sockets.addrs.to_host_upstream_targets(host_gameplay_udp),
         mesh,
+        control_handler,
         demux_handles,
         shutdown,
     );
@@ -1159,6 +1164,7 @@ fn spawn_iroh_accept_loop(
     iroh_node: Arc<IrohNode>,
     targets: rr_network::HostUpstreamTargets,
     mesh: Arc<PeerMeshRouter>,
+    control_handler: ControlRpcHandler,
     demux_handles: Arc<Mutex<Vec<HostConnectionDemux>>>,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
@@ -1171,11 +1177,12 @@ fn spawn_iroh_accept_loop(
                     let Ok(conn) = incoming else { break; };
                     let slot = next_slot;
                     next_slot = next_slot.saturating_add(1).max(1);
-                    if let Ok(demux) = HostConnectionDemux::spawn_for_peer(
+                    if let Ok(demux) = HostConnectionDemux::spawn_for_peer_with_control(
                         slot,
                         conn,
                         HostDemuxConfig::new(targets),
                         Arc::clone(&mesh),
+                        Some(Arc::clone(&control_handler)),
                     )
                     .await
                     {

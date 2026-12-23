@@ -13,8 +13,10 @@ pub mod route;
 
 pub use bridge::{
     BROADCAST_SLOT, BoundBridgeAddrs, BridgePorts, ClientBridgeConfig, ClientLoopbackBridge,
-    GameplayDatagram, HOST_SLOT, HostConnectionDemux, HostDemuxConfig, HostUpstreamTargets,
-    PeerMeshRouter, StreamHeader, TunnelChannel,
+    ControlRpcFuture, ControlRpcHandler, ControlRpcOutcome, GameplayDatagram, HOST_SLOT,
+    HostConnectionDemux, HostDemuxConfig, HostUpstreamTargets, MAX_CONTROL_RPC_BYTES,
+    PeerControlContext, PeerMeshRouter, StreamHeader, TunnelChannel, read_framed_message,
+    write_framed_message, write_stream_header,
 };
 
 pub use endpoint::{
@@ -27,6 +29,7 @@ pub use identity::{
     generate_secret_key, load_or_generate_secret_key, parse_endpoint_id,
 };
 pub use iroh::EndpointAddr;
+pub use iroh::endpoint::Connection as IrohConnection;
 pub use latency::{
     BatchPingConfig, DEFAULT_BATCH_CONCURRENCY, DEFAULT_PING_INTERVAL, DEFAULT_PING_TIMEOUT,
     HostPingConfig, HostPingMonitor, PingSample, PingStatus, ServerPingResult,
