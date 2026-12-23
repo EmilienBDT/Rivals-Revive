@@ -4,6 +4,28 @@
 //! headless `rr-server` binary on Linux (official public server with
 //! `--relay-only` to hide the host's public IP).
 
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod error;
+pub mod lifecycle;
+pub mod ports;
+pub mod runtime;
+pub mod worker_sync;
+
+pub use cli::{CliAction, HEADLESS_USAGE, HeadlessCliArgs};
+pub use error::{ErrorActionability, PortBlocker, PortProtocol, ServerError, UserRemediation};
+pub use lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
+pub use ports::{
+    BoundServerAddrs, ServerPorts, check_ports_available, identify_port_blocker,
+    parse_linux_ss_blocker, parse_windows_netstat_pid, parse_windows_tasklist_name,
+};
+pub use runtime::{GameServerConfig, GameServerHandle};
+pub use worker_sync::{
+    WorkerHeartbeatConfig, WorkerRegistrationHandle, WorkerSyncClient, WorkerSyncMode,
+    spawn_heartbeat_loop,
+};
+
 /// Returns a short identity banner describing this server build.
 #[must_use]
 pub fn banner() -> String {

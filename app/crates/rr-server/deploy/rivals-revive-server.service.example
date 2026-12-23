@@ -1,0 +1,35 @@
+# Copy to `/etc/systemd/system/rivals-revive-server.service` on Linux hosts.
+# Ensure `/etc/rivals-revive/server.env` is owned by root:rivals-revive with mode `0640`
+# (or `0600` when readable by the service user) and `/var/lib/rivals-revive` is `0700`.
+
+[Unit]
+Description=Rivals Revive Official Headless Game Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rivals-revive
+Group=rivals-revive
+WorkingDirectory=/var/lib/rivals-revive
+EnvironmentFile=/etc/rivals-revive/server.env
+ExecStart=/usr/local/bin/rr-server --headless --relay-only --data-dir /var/lib/rivals-revive
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rivals-revive
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
