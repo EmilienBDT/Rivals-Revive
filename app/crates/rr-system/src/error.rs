@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 /// Error returned by Windows/OS integration utilities (`hosts`, firewall, DNS,
-/// process snapshots, career save backups, single-instance guard, launcher, and privileges).
+/// process snapshots, career save backups, single-instance guard, launcher,
+/// privileges, and auto-updater).
 #[derive(Debug, Error)]
 pub enum SystemError {
     /// Operation requires administrator privileges.
@@ -59,6 +60,23 @@ pub enum SystemError {
     /// Querying or elevating process privileges failed.
     #[error("privilege check failed: {0}")]
     PrivilegeCheck(String),
+    /// Checking the remote release manifest failed.
+    #[error("update check failed: {0}")]
+    UpdateCheckFailed(String),
+    /// Downloading an update artifact failed.
+    #[error("update download failed: {0}")]
+    UpdateDownloadFailed(String),
+    /// Downloaded update failed SHA-256 verification.
+    #[error("update SHA-256 mismatch (expected {expected}, got {actual})")]
+    UpdateChecksumMismatch {
+        /// Expected hex SHA-256 digest.
+        expected: String,
+        /// Computed hex SHA-256 digest.
+        actual: String,
+    },
+    /// Applying a verified update binary failed.
+    #[error("failed to apply update: {0}")]
+    UpdateApplyFailed(String),
     /// Feature is unavailable on the current operating system.
     #[error("unsupported platform: {0}")]
     UnsupportedPlatform(String),
@@ -81,6 +99,10 @@ impl SystemError {
                 | Self::SaveBackupIo { .. }
                 | Self::LaunchPrecondition(_)
                 | Self::LaunchFailed(_)
+                | Self::UpdateCheckFailed(_)
+                | Self::UpdateDownloadFailed(_)
+                | Self::UpdateChecksumMismatch { .. }
+                | Self::UpdateApplyFailed(_)
         )
     }
 
@@ -91,6 +113,10 @@ impl SystemError {
             Self::ElevationRequired { action } => format!(
                 "Administrator rights are required to {action}. Relaunch Rivals Revive as Administrator and retry."
             ),
+            Self::UpdateChecksumMismatch { .. } => {
+                "The downloaded update failed SHA-256 integrity verification and was discarded."
+                    .to_owned()
+            }
             Self::InvalidHostEntry(msg)
             | Self::HostsVerificationFailed(msg)
             | Self::ProcessSnapshot(msg)
@@ -98,6 +124,9 @@ impl SystemError {
             | Self::LaunchPrecondition(msg)
             | Self::LaunchFailed(msg)
             | Self::PrivilegeCheck(msg)
+            | Self::UpdateCheckFailed(msg)
+            | Self::UpdateDownloadFailed(msg)
+            | Self::UpdateApplyFailed(msg)
             | Self::UnsupportedPlatform(msg)
             | Self::Internal(msg) => msg.clone(),
             Self::HostsIo { path, source } => {

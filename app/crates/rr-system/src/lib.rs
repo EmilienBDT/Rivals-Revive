@@ -2,7 +2,7 @@
 //! locale-independent Defender Firewall COM rules, fast process inspection,
 //! EA App / career save / DLC discovery, single-instance guard, game launch
 //! orchestration, UAC / Built-in Administrator support, OS preferences, and
-//! auto-updater.
+//! secure auto-updater.
 
 #![deny(unsafe_code)]
 
@@ -17,6 +17,7 @@ pub mod os_prefs;
 pub mod privileges;
 pub mod process;
 pub mod single_instance;
+pub mod updater;
 
 pub use discovery::{
     GAME_EXE_X64, GAME_EXE_X86, InstallationDiscovery, SAVE_RELATIVE_SUBDIR, STEAM_APP_ID,
@@ -65,6 +66,14 @@ pub use process::{
 };
 pub use single_instance::{
     DEFAULT_INSTANCE_MUTEX, DEFAULT_WAKE_EVENT, InstanceAcquisition, SingleInstanceGuard,
+};
+pub use updater::{
+    DEFAULT_ASSET_SUFFIX, DEFAULT_CHECKSUM_ASSET, DEFAULT_RELEASES_API_URL,
+    DEFAULT_UPDATER_TIMEOUT, MAX_RELEASE_MANIFEST_BYTES, MAX_UPDATE_BINARY_BYTES, ReleaseInfo,
+    SemVer, UpdateCheckMode, UpdateCheckOutcome, UpdaterClient, UpdaterConfig, apply_staged_binary,
+    backup_exe_path, cleanup_previous_update_backup, compute_file_sha256_hex, compute_sha256_hex,
+    evaluate_update_decision, parse_sha256_from_sums, relaunch_updated_exe, verify_sha256_bytes,
+    verify_sha256_file,
 };
 
 #[cfg(test)]

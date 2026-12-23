@@ -2668,9 +2668,15 @@ dependencies = [
 name = "rr-system"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "rr-core",
  "rr-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "windows",
 ]
