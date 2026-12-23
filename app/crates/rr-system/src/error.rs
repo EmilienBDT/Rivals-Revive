@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 /// Error returned by Windows/OS integration utilities (`hosts`, firewall, DNS,
-/// process snapshots, and career save backups).
+/// process snapshots, career save backups, single-instance guard, launcher, and privileges).
 #[derive(Debug, Error)]
 pub enum SystemError {
     /// Operation requires administrator privileges.
@@ -47,6 +47,18 @@ pub enum SystemError {
         #[source]
         source: std::io::Error,
     },
+    /// Single-instance mutex or wakeup event error.
+    #[error("single-instance error: {0}")]
+    SingleInstance(String),
+    /// Precondition for launching the game was not satisfied.
+    #[error("cannot launch game: {0}")]
+    LaunchPrecondition(String),
+    /// Launching the game via EA App, Steam, or executable failed.
+    #[error("failed to launch game: {0}")]
+    LaunchFailed(String),
+    /// Querying or elevating process privileges failed.
+    #[error("privilege check failed: {0}")]
+    PrivilegeCheck(String),
     /// Feature is unavailable on the current operating system.
     #[error("unsupported platform: {0}")]
     UnsupportedPlatform(String),
@@ -56,8 +68,7 @@ pub enum SystemError {
 }
 
 impl SystemError {
-    /// Returns `true` when the user can resolve the issue from the desktop UI or OS settings
-    /// (e.g. restarting as Administrator, unlocking `hosts`, adjusting security software).
+    /// Returns `true` when the user can resolve the issue from the desktop UI or OS settings.
     #[must_use]
     pub const fn is_user_fixable(&self) -> bool {
         matches!(
@@ -68,6 +79,8 @@ impl SystemError {
                 | Self::HostsVerificationFailed(_)
                 | Self::DnsFlushFailed(_)
                 | Self::SaveBackupIo { .. }
+                | Self::LaunchPrecondition(_)
+                | Self::LaunchFailed(_)
         )
     }
 
@@ -81,6 +94,10 @@ impl SystemError {
             Self::InvalidHostEntry(msg)
             | Self::HostsVerificationFailed(msg)
             | Self::ProcessSnapshot(msg)
+            | Self::SingleInstance(msg)
+            | Self::LaunchPrecondition(msg)
+            | Self::LaunchFailed(msg)
+            | Self::PrivilegeCheck(msg)
             | Self::UnsupportedPlatform(msg)
             | Self::Internal(msg) => msg.clone(),
             Self::HostsIo { path, source } => {
