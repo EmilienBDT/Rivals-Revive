@@ -36,6 +36,24 @@ pub enum WireSessionPreference {
     CreateNewPrivate,
 }
 
+/// Summary of one player currently connected to a server (either waiting in the
+/// pre-game lobby over `iroh` or actively seated inside an `AllDrive` session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireOnlinePlayer {
+    /// Logical `iroh` mesh peer slot (`0` if connected locally without a tunnel).
+    pub peer_slot: u16,
+    /// Primary `Blaze` UID once authenticated in-game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<i64>,
+    /// Display name.
+    pub display_name: String,
+    /// `true` once `NFS14.exe` completed `Blaze` login on this server.
+    pub in_game: bool,
+    /// Active `AllDrive` session `GID`, if seated in a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_gid: Option<i64>,
+}
+
 /// Summary of one player seated inside an active `AllDrive` session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSessionPlayer {
@@ -200,6 +218,9 @@ pub enum ControlResponse {
         max_players: u16,
         /// Number of active `AllDrive` sessions.
         active_sessions: u16,
+        /// Currently connected players on the server (lobby and in-game).
+        #[serde(default)]
+        players: Vec<WireOnlinePlayer>,
         /// Currently visible public sessions for the in-app session browser.
         sessions: Vec<WireSessionSummary>,
         /// Whether the optional uploaded avatar was validated and accepted.
@@ -235,6 +256,9 @@ pub enum ControlResponse {
         max_players: u16,
         /// Number of active `AllDrive` sessions.
         active_sessions: u16,
+        /// Currently connected players on the server (lobby and in-game).
+        #[serde(default)]
+        players: Vec<WireOnlinePlayer>,
         /// Public session summaries.
         sessions: Vec<WireSessionSummary>,
     },

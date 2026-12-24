@@ -14,8 +14,9 @@ use rr_api_types::{
 };
 use rr_core::{AppPaths, LogBuffer};
 use rr_network::{
-    ControlRpcHandler, HostConnectionDemux, HostDemuxConfig, HostPingConfig, HostPingMonitor,
-    IrohNode, IrohNodeConfig, PeerMeshRouter, load_or_generate_secret_key, probe_endpoint_addr,
+    BlazePeerRegistry, ControlRpcHandler, HostConnectionDemux, HostDemuxConfig, HostPingConfig,
+    HostPingMonitor, IrohNode, IrohNodeConfig, NetworkError, PeerMeshRouter,
+    load_or_generate_secret_key, probe_endpoint_addr,
 };
 use rr_protocol::blaze::{BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, RedirectorConfig};
 use rr_protocol::bytevault::{is_http_prefix, serve_bytevault_tls_connection};
@@ -29,7 +30,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::control::build_control_rpc_handler;
+use crate::control::{LobbyCountersCallback, build_control_rpc_handler_with_counters};
 use crate::error::{PortProtocol, ServerError};
 use crate::lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};
 use crate::lobby::{LobbyConfig, LobbyManager};
@@ -74,6 +75,10 @@ pub struct GameServerConfig {
     pub bind_ip: Ipv4Addr,
     /// Local listener ports.
     pub ports: ServerPorts,
+    /// Optional port overrides advertised inside `Redirector` and `Util.preAuth`
+    /// (useful when co-locating a relay-only server on ephemeral ports behind a
+    /// client loopback bridge bound to the standard game ports).
+    pub advertised_ports: Option<ServerPorts>,
     /// Optional override for the persistent data directory (PKI, `iroh` key, lobby, stats).
     pub data_root: Option<PathBuf>,
     /// `iroh` QUIC/DERP configuration.
@@ -101,13 +106,17 @@ impl Default for GameServerConfig {
             max_players: DEFAULT_MAX_PLAYERS,
             bind_ip: Ipv4Addr::LOCALHOST,
             ports: ServerPorts::default(),
+            advertised_ports: None,
             data_root: None,
             iroh_config: IrohNodeConfig::default(),
             worker_sync: None,
             wait_for_iroh_online: false,
             check_ports_before_bind: true,
             host_gameplay_udp: None,
-            ping_config: HostPingConfig::default(),
+            ping_config: HostPingConfig {
+                timeout: Duration::from_secs(5),
+                ..HostPingConfig::default()
+            },
             enable_self_ping: true,
             console_buffer: None,
         }
@@ -123,6 +132,7 @@ impl GameServerConfig {
             max_players: DEFAULT_MAX_PLAYERS,
             bind_ip: Ipv4Addr::LOCALHOST,
             ports: ServerPorts::ephemeral(),
+            advertised_ports: None,
             data_root: Some(data_root),
             iroh_config: IrohNodeConfig::local_loopback(),
             worker_sync: None,
@@ -194,6 +204,7 @@ impl GameServerHandle {
         let (bound_sockets, core_cfg, telemetry, lobby) = match bind_and_init_lobby(
             config.bind_ip,
             config.ports,
+            config.advertised_ports,
             config.max_players,
             config.ping_config.interval.as_secs(),
             config.console_buffer.clone(),
@@ -503,20 +514,24 @@ struct BoundSockets {
     addrs: BoundServerAddrs,
 }
 
-fn build_core_config(addrs: &BoundServerAddrs) -> BlazeCoreConfig {
+fn build_core_config(addrs: &BoundServerAddrs, advertised_ports: Option<ServerPorts>) -> BlazeCoreConfig {
+    let blaze_port = advertised_ports.map_or(addrs.blaze_tcp.port(), |p| p.blaze_tcp);
+    let qos_port = advertised_ports.map_or(addrs.qos_udp_primary.port(), |p| p.qos_udp_primary);
     BlazeCoreConfig {
         redirector: RedirectorConfig {
-            blaze_port: addrs.blaze_tcp.port(),
+            blaze_port,
             ..RedirectorConfig::default()
         },
-        qos_port: addrs.qos_udp_primary.port(),
+        qos_port,
         ..BlazeCoreConfig::default()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bind_and_init_lobby(
     bind_ip: Ipv4Addr,
     ports: ServerPorts,
+    advertised_ports: Option<ServerPorts>,
     max_players: u16,
     ping_interval_secs: u64,
     console_buffer: Option<LogBuffer>,
@@ -536,7 +551,7 @@ async fn bind_and_init_lobby(
         Some("Binding protocol listeners...".to_owned()),
     ));
     let bound_sockets = bind_all_listeners(bind_ip, ports).await?;
-    let core_cfg = build_core_config(&bound_sockets.addrs);
+    let core_cfg = build_core_config(&bound_sockets.addrs, advertised_ports);
     let telemetry = Arc::new(ServerTelemetry::new(
         progress_tx.subscribe(),
         ping_interval_secs,
@@ -628,6 +643,7 @@ async fn start_self_ping_monitor(
     Option<Arc<IrohNode>>,
     Option<JoinHandle<()>>,
 ) {
+    let is_local_loopback = probe_cfg.local_loopback_only;
     let probe_node = match IrohNode::bind(probe_cfg).await {
         Ok(node) => Arc::new(node),
         Err(err) => {
@@ -635,6 +651,9 @@ async fn start_self_ping_monitor(
             return (None, None, None);
         }
     };
+    if !is_local_loopback {
+        let _ = probe_node.wait_online().await;
+    }
     let probe_ref = Arc::clone(&probe_node);
     let monitor = HostPingMonitor::start_with_probe(ping_config, move |timeout| {
         let node = Arc::clone(&probe_ref);
@@ -886,10 +905,19 @@ fn spawn_protocol_tasks(
     shutdown: ShutdownToken,
 ) -> Vec<JoinHandle<()>> {
     let qos_cfg = QosConfig {
-        port: sockets.addrs.qos_udp_primary.port(),
+        port: core_cfg.qos_port,
         ..QosConfig::default()
     };
-    let control_handler = build_control_rpc_handler(server_name, Arc::clone(&lobby));
+    let blaze_registry = Arc::new(BlazePeerRegistry::new());
+    let cnt_for_cb = Arc::clone(&counters);
+    let counters_cb: LobbyCountersCallback = Arc::new(move |players, sessions| {
+        cnt_for_cb.store(players, sessions);
+    });
+    let control_handler = build_control_rpc_handler_with_counters(
+        server_name,
+        Arc::clone(&lobby),
+        Some(counters_cb),
+    );
 
     let redir_task = spawn_redirector_loop(
         sockets.redirector_tcp,
@@ -902,9 +930,14 @@ fn spawn_protocol_tasks(
         identity,
         Arc::clone(&lobby),
         Arc::clone(&counters),
+        Arc::clone(&blaze_registry),
         shutdown.clone(),
     );
-    let migration_task = spawn_migration_timer_loop(lobby, counters, shutdown.clone());
+    let migration_task = spawn_migration_timer_loop(
+        Arc::clone(&lobby),
+        Arc::clone(&counters),
+        shutdown.clone(),
+    );
     let qos_http_task = spawn_qos_http_loop(sockets.qos_http_tcp, qos_cfg, shutdown.clone());
     let qos_udp1_task = spawn_qos_udp_loop(sockets.qos_udp_primary, qos_cfg, shutdown.clone());
     let qos_udp2_task = spawn_qos_udp_loop(sockets.qos_udp_secondary, qos_cfg, shutdown.clone());
@@ -913,6 +946,9 @@ fn spawn_protocol_tasks(
         sockets.addrs.to_host_upstream_targets(host_gameplay_udp),
         mesh,
         control_handler,
+        blaze_registry,
+        lobby,
+        counters,
         demux_handles,
         shutdown,
     );
@@ -957,24 +993,56 @@ async fn handle_redirector_connection(
     identity: Arc<ServerIdentity>,
     core_cfg: BlazeCoreConfig,
 ) {
-    let Ok(mut tls) = accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await else {
-        return;
+    let mut tls = match accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::warn!(%peer, error = %err, "redirector TLS handshake failed");
+            return;
+        }
     };
+    tracing::debug!(%peer, "redirector TLS session accepted");
     let mut router = BlazeCoreRouter::new(core_cfg);
     let mut session = BlazeSessionState::new(peer_ipv4(peer));
     let mut buf = Vec::new();
     loop {
         match tls.read_app_data().await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            Ok(None) | Err(_) => return,
-        }
-        while let Ok(Some((frame, consumed))) = Fire2Frame::try_decode_prefix(&buf) {
-            buf.drain(..consumed);
-            if let Ok(Some(outcome)) = router.handle_frame(&mut session, &frame, now_unix_secs())
-                && let Ok(encoded) = outcome.reply.encode()
-                && tls.write_app_data(&encoded).await.is_err()
-            {
+            Ok(None) => {
+                tracing::debug!(%peer, "redirector TLS session closed");
                 return;
+            }
+            Err(err) => {
+                tracing::debug!(%peer, error = %err, "redirector TLS read ended");
+                return;
+            }
+        }
+        loop {
+            match Fire2Frame::try_decode_prefix(&buf) {
+                Ok(Some((frame, consumed))) => {
+                    buf.drain(..consumed);
+                    let name = rr_protocol::blaze::rpc_name(frame.component, frame.command);
+                    tracing::debug!(
+                        %peer,
+                        comp = frame.component,
+                        cmd = frame.command,
+                        seq = frame.seq,
+                        rpc = %name,
+                        payload_len = frame.payload.len(),
+                        "redirector frame received"
+                    );
+                    if let Ok(Some(outcome)) =
+                        router.handle_frame(&mut session, &frame, now_unix_secs())
+                        && let Ok(encoded) = outcome.reply.encode()
+                        && tls.write_app_data(&encoded).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(%peer, error = %err, "redirector Fire2 decode failed");
+                    return;
+                }
             }
         }
     }
@@ -985,6 +1053,7 @@ fn spawn_blaze_loop(
     identity: Arc<ServerIdentity>,
     lobby: Arc<Mutex<LobbyManager>>,
     counters: Arc<LiveServerCounters>,
+    blaze_registry: Arc<BlazePeerRegistry>,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -996,8 +1065,9 @@ fn spawn_blaze_loop(
                     let id = Arc::clone(&identity);
                     let mgr = Arc::clone(&lobby);
                     let cnt = Arc::clone(&counters);
+                    let reg = Arc::clone(&blaze_registry);
                     tokio::spawn(async move {
-                        handle_blaze_or_bytevault(stream, peer, id, mgr, cnt).await;
+                        handle_blaze_or_bytevault(stream, peer, id, mgr, cnt, reg).await;
                     });
                 }
             }
@@ -1005,21 +1075,36 @@ fn spawn_blaze_loop(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_blaze_or_bytevault(
     stream: TcpStream,
     peer: SocketAddr,
     identity: Arc<ServerIdentity>,
     lobby: Arc<Mutex<LobbyManager>>,
     counters: Arc<LiveServerCounters>,
+    blaze_registry: Arc<BlazePeerRegistry>,
 ) {
-    let Ok(mut tls) = accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await else {
-        return;
+    let mut tls = match accept_tls11_rc4(stream, &identity, &TlsServerConfig::default()).await {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::warn!(%peer, error = %err, "blaze/bytevault TLS handshake failed");
+            return;
+        }
     };
-    let Ok(Some(first_chunk)) = tls.read_app_data().await else {
-        return;
+    let first_chunk = match tls.read_app_data().await {
+        Ok(Some(chunk)) => chunk,
+        Ok(None) => {
+            tracing::debug!(%peer, "blaze/bytevault closed before first frame");
+            return;
+        }
+        Err(err) => {
+            tracing::debug!(%peer, error = %err, "blaze/bytevault read error on first frame");
+            return;
+        }
     };
 
     if is_http_prefix(&first_chunk) {
+        tracing::debug!(%peer, len = first_chunk.len(), "bytevault HTTP-over-TLS request");
         let mut bv_state = lobby.lock().await.bytevault_snapshot();
         let inventory = DlcInventory::complete_edition();
         let _ =
@@ -1028,14 +1113,39 @@ async fn handle_blaze_or_bytevault(
         return;
     }
 
+    let peer_slot = blaze_registry.lookup(peer.port()).await;
+    tracing::debug!(%peer, ?peer_slot, "blaze TLS session accepted");
     let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<Fire2Frame>();
     let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
     let mut session = BlazeSessionState::new(peer_ipv4(peer));
+    if let Some(slot) = peer_slot {
+        lobby.lock().await.attach_blaze_peer(slot, &mut session);
+    }
     let mut buf = first_chunk;
 
     'conn: loop {
-        while let Ok(Some((frame, consumed))) = Fire2Frame::try_decode_prefix(&buf) {
+        loop {
+            let (frame, consumed) = match Fire2Frame::try_decode_prefix(&buf) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(%peer, error = %err, "blaze Fire2 decode failed");
+                    break 'conn;
+                }
+            };
             buf.drain(..consumed);
+            let rpc = rr_protocol::blaze::rpc_name(frame.component, frame.command);
+            tracing::debug!(
+                %peer,
+                ?peer_slot,
+                uid = ?session.uid,
+                comp = frame.component,
+                cmd = frame.command,
+                seq = frame.seq,
+                %rpc,
+                payload_len = frame.payload.len(),
+                "blaze frame received"
+            );
             let outcome = {
                 let mut mgr = lobby.lock().await;
                 let res = mgr.handle_blaze_frame_with_disconnect(
@@ -1045,17 +1155,38 @@ async fn handle_blaze_or_bytevault(
                     Some(&disconnect_tx),
                     now_unix_secs(),
                 );
+                if res.is_ok()
+                    && let (Some(uid), Some(slot)) = (session.uid, peer_slot)
+                {
+                    mgr.link_uid_to_peer_slot(uid, slot);
+                }
                 let (players, sessions) = mgr.live_counts();
                 counters.store(players, sessions);
                 res
             };
-            let Ok(outcome) = outcome else {
-                break 'conn;
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(err) => {
+                    tracing::warn!(%peer, %rpc, error = %err, "blaze frame dispatch failed");
+                    break 'conn;
+                }
             };
-            if let Some(reply) = outcome.reply
-                && write_frame(&mut tls, &reply).await.is_err()
-            {
-                break 'conn;
+            if outcome.reply.is_none() && outcome.direct_notifications.is_empty() {
+                tracing::debug!(%peer, %rpc, "blaze frame produced no reply");
+            }
+            if let Some(reply) = outcome.reply {
+                tracing::debug!(
+                    %peer,
+                    %rpc,
+                    reply_comp = reply.component,
+                    reply_cmd = reply.command,
+                    reply_seq = reply.seq,
+                    reply_len = reply.payload.len(),
+                    "blaze reply sent"
+                );
+                if write_frame(&mut tls, &reply).await.is_err() {
+                    break 'conn;
+                }
             }
             for notif in outcome.direct_notifications {
                 if write_frame(&mut tls, &notif).await.is_err() {
@@ -1067,6 +1198,7 @@ async fn handle_blaze_or_bytevault(
         tokio::select! {
             changed = disconnect_rx.changed() => {
                 if changed.is_ok() && *disconnect_rx.borrow() {
+                    tracing::debug!(%peer, "blaze forced disconnect triggered");
                     break 'conn;
                 }
             }
@@ -1080,7 +1212,14 @@ async fn handle_blaze_or_bytevault(
             read_res = tls.read_app_data() => {
                 match read_res {
                     Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-                    Ok(None) | Err(_) => break 'conn,
+                    Ok(None) => {
+                        tracing::debug!(%peer, uid = ?session.uid, "blaze TLS session closed by peer");
+                        break 'conn;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%peer, uid = ?session.uid, error = %err, "blaze TLS read error");
+                        break 'conn;
+                    }
                 }
             }
         }
@@ -1137,7 +1276,10 @@ fn spawn_qos_http_loop(
                     let Ok((mut stream, peer)) = accepted else { break; };
                     let peer_ip = peer_ipv4(peer);
                     tokio::spawn(async move {
-                        let _ = serve_qos_http_stream(&mut stream, &qos_cfg, peer_ip).await;
+                        match serve_qos_http_stream(&mut stream, &qos_cfg, peer_ip).await {
+                            Ok(()) => tracing::debug!(%peer, "QoS HTTP request answered"),
+                            Err(err) => tracing::debug!(%peer, error = %err, "QoS HTTP request error"),
+                        }
                     });
                 }
             }
@@ -1154,17 +1296,26 @@ fn spawn_qos_udp_loop(
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
-                _ = reply_qos_udp_once(&socket, &qos_cfg) => {}
+                res = reply_qos_udp_once(&socket, &qos_cfg) => {
+                    match res {
+                        Ok((peer, kind)) => tracing::debug!(%peer, ?kind, "QoS UDP probe answered"),
+                        Err(err) => tracing::debug!(error = %err, "QoS UDP probe error"),
+                    }
+                }
             }
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_iroh_accept_loop(
     iroh_node: Arc<IrohNode>,
     targets: rr_network::HostUpstreamTargets,
     mesh: Arc<PeerMeshRouter>,
     control_handler: ControlRpcHandler,
+    blaze_registry: Arc<BlazePeerRegistry>,
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters: Arc<LiveServerCounters>,
     demux_handles: Arc<Mutex<Vec<HostConnectionDemux>>>,
     mut shutdown: ShutdownToken,
 ) -> JoinHandle<()> {
@@ -1173,21 +1324,64 @@ fn spawn_iroh_accept_loop(
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
-                incoming = iroh_node.accept() => {
-                    let Ok(conn) = incoming else { break; };
+                incoming = iroh_node.accept_incoming() => {
+                    let incoming = match incoming {
+                        Ok(inc) => inc,
+                        Err(NetworkError::AcceptClosed) => break,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "transient iroh accept error; continuing");
+                            continue;
+                        }
+                    };
                     let slot = next_slot;
                     next_slot = next_slot.saturating_add(1).max(1);
-                    if let Ok(demux) = HostConnectionDemux::spawn_for_peer_with_control(
-                        slot,
-                        conn,
-                        HostDemuxConfig::new(targets),
-                        Arc::clone(&mesh),
-                        Some(Arc::clone(&control_handler)),
-                    )
-                    .await
-                    {
-                        demux_handles.lock().await.push(demux);
-                    }
+                    let mesh_c = Arc::clone(&mesh);
+                    let handler_c = Arc::clone(&control_handler);
+                    let reg_c = Arc::clone(&blaze_registry);
+                    let lobby_c = Arc::clone(&lobby);
+                    let cnt_c = Arc::clone(&counters);
+                    let demux_c = Arc::clone(&demux_handles);
+                    tokio::spawn(async move {
+                        let accepting = match incoming.accept() {
+                            Ok(acc) => acc,
+                            Err(err) => {
+                                tracing::debug!(slot, error = %err, "rejected malformed incoming iroh handshake");
+                                return;
+                            }
+                        };
+                        let conn = match accepting.await {
+                            Ok(c) => c,
+                            Err(err) => {
+                                tracing::debug!(slot, error = %err, "incoming iroh handshake failed");
+                                return;
+                            }
+                        };
+                        let conn_watch = conn.clone();
+                        match HostConnectionDemux::spawn_for_peer_with_registry(
+                            slot,
+                            conn,
+                            HostDemuxConfig::new(targets),
+                            mesh_c,
+                            Some(handler_c),
+                            Some(reg_c),
+                        )
+                        .await
+                        {
+                            Ok(demux) => {
+                                demux_c.lock().await.push(demux);
+                                let _ = conn_watch.closed().await;
+                                let (players, sessions) = {
+                                    let mut mgr = lobby_c.lock().await;
+                                    let _ = mgr.disconnect_peer_slot(slot, now_unix_secs());
+                                    mgr.live_counts()
+                                };
+                                cnt_c.store(players, sessions);
+                            }
+                            Err(err) => {
+                                tracing::warn!(slot, error = %err, "failed to spawn host connection demux");
+                            }
+                        }
+                    });
                 }
             }
         }

@@ -603,3 +603,140 @@ async fn avatar_lifecycle_add_replace_and_remove_propagates_to_host() -> TestRes
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn server_accept_loop_survives_aborted_incoming_handshakes() -> TestResult {
+    let tmp = TempDir::new("accept-resilience")?;
+    let server = GameServerHandle::start(GameServerConfig::local_test(tmp.0.clone())).await?;
+
+    // Send a handshake using the wrong ALPN so the server-side accept fails.
+    let bad_node = IrohNode::bind(IrohNodeConfig {
+        alpn: b"invalid-alpn/99".to_vec(),
+        ..IrohNodeConfig::local_loopback()
+    })
+    .await?;
+    let bad_res = bad_node
+        .connect_addr(server.iroh_node().endpoint_addr())
+        .await;
+    assert!(bad_res.is_err());
+    bad_node.close().await;
+
+    // The server must keep accepting valid clients without exiting its accept loop.
+    let client_node = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+    let identity = ClientIdentity {
+        ea_account_id: Some("EA_SURVIVOR".to_owned()),
+        persona_id: Some(91_001),
+        display_name: "Survivor".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec![],
+    };
+    let session = ConnectedHostSession::connect_to_addr(
+        &client_node,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &identity,
+        HostConnectConfig {
+            start_loopback_bridge: false,
+            ..HostConnectConfig::default()
+        },
+        None,
+    )
+    .await?;
+
+    let (online, _max, players, _sessions) = session.refresh_lobby_snapshot().await?;
+    assert_eq!(online, 1);
+    assert_eq!(players.len(), 1);
+    assert_eq!(players[0].display_name, "Survivor");
+    assert!(!players[0].in_game);
+
+    session.disconnect().await;
+    client_node.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lobby_presence_transitions_to_in_game_without_double_count() -> TestResult {
+    let tmp = TempDir::new("presence-transition")?;
+    let server = GameServerHandle::start(GameServerConfig::local_test(tmp.0.clone())).await?;
+    let client_node = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+
+    // Intentionally omit persona_id to verify peer_slot attribution end-to-end.
+    let identity = ClientIdentity {
+        ea_account_id: Some("EA_EBONIGHT".to_owned()),
+        persona_id: None,
+        display_name: "EBONIGHTfr".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec!["NFS14_COMPLETE".to_owned()],
+    };
+    let session = ConnectedHostSession::connect_to_addr(
+        &client_node,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &identity,
+        HostConnectConfig {
+            bridge_ports: BridgePorts::ephemeral(),
+            ..HostConnectConfig::default()
+        },
+        None,
+    )
+    .await?;
+
+    assert!(matches!(
+        session.state(),
+        ClientConnectionState::Connected {
+            online_players: 1,
+            ref players,
+            ..
+        } if players.len() == 1 && players[0].display_name == "EBONIGHTfr" && !players[0].in_game
+    ));
+
+    let (online_lobby, _max, players_lobby, _sess) = session.refresh_lobby_snapshot().await?;
+    assert_eq!(online_lobby, 1);
+    assert_eq!(players_lobby.len(), 1);
+    assert_eq!(players_lobby[0].display_name, "EBONIGHTfr");
+    assert!(!players_lobby[0].in_game);
+    assert_eq!(players_lobby[0].session_gid, None);
+
+    // Connect a TLS 1.1 RC4 Blaze client through ClientLoopbackBridge -> iroh -> rr-server.
+    let bound = session
+        .bound_bridge_addrs()
+        .ok_or("missing bridge addresses")?;
+    let tcp = tokio::net::TcpStream::connect(bound.blaze_tcp).await?;
+    let (mut tls, _server_cert_der) =
+        rr_protocol::tls::connect_tls11_rc4_client(tcp, rr_protocol::tls::VER_SSL30).await?;
+
+    let login = login_frame(1, "tok-ebonight")?.encode()?;
+    tls.write_app_data(&login).await?;
+    let _ = tls.read_app_data().await?;
+
+    // Wait briefly for the server loop to process login + triad + attribution.
+    let (online_game, _max, players_game, _sess) = session.refresh_lobby_snapshot().await?;
+    assert_eq!(online_game, 1, "must not double-count lobby + Blaze player");
+    assert_eq!(players_game.len(), 1);
+    assert_eq!(players_game[0].display_name, "EBONIGHTfr");
+    assert!(players_game[0].in_game);
+
+    // Create a public session over the bridged Blaze socket and confirm it appears.
+    let create = create_game_frame(2, "Redview Live", "Public", 6, IpPairAddr::default())?.encode()?;
+    tls.write_app_data(&create).await?;
+    let _ = tls.read_app_data().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let (online_sess, _max, players_sess, sessions) = session.refresh_lobby_snapshot().await?;
+    assert_eq!(online_sess, 1);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].host_name, "EBONIGHTfr");
+    assert_eq!(players_sess[0].session_gid, Some(sessions[0].gid));
+
+    drop(tls);
+    session.disconnect().await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(server.lobby().lock().await.online_count(), 0);
+
+    client_node.close().await;
+    server.shutdown().await;
+    Ok(())
+}

@@ -279,19 +279,29 @@ impl IrohNode {
         &self.endpoint
     }
 
-    /// Accepts the next incoming mutually authenticated `iroh` QUIC connection.
+    /// Waits for the next incoming `iroh` connection handle without completing the
+    /// TLS handshake on the caller task, so accept loops can handshake peers
+    /// concurrently and never block or exit on one peer's transient error.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::AcceptClosed`] if the endpoint shuts down, or
-    /// [`NetworkError::ConnectFailed`] if the incoming handshake fails.
+    /// Returns [`NetworkError::AcceptClosed`] when the endpoint shuts down.
+    pub async fn accept_incoming(&self) -> Result<iroh::endpoint::Incoming, NetworkError> {
+        self.endpoint
+            .accept()
+            .await
+            .ok_or(NetworkError::AcceptClosed)
+    }
+
+    /// Accepts the next incoming mutually authenticated `iroh` QUIC connection,
+    /// ignoring transient per-peer handshake failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::AcceptClosed`] when the endpoint shuts down.
     pub async fn accept(&self) -> Result<Connection, NetworkError> {
         loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(NetworkError::AcceptClosed)?;
+            let incoming = self.accept_incoming().await?;
             let accepting = match incoming.accept() {
                 Ok(acc) => acc,
                 Err(err) => {
@@ -302,11 +312,10 @@ impl IrohNode {
             match accepting.await {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
-                    tracing::debug!(error = %err, "incoming iroh handshake failed");
-                    return Err(NetworkError::ConnectFailed {
-                        peer: "incoming".to_owned(),
-                        detail: err.to_string(),
-                    });
+                    tracing::debug!(
+                        error = %err,
+                        "incoming iroh handshake failed; continuing accept loop"
+                    );
                 }
             }
         }

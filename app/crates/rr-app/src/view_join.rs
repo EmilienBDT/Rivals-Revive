@@ -75,6 +75,8 @@ fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
     }
 
     if let JoinConnectionStatus::Connected(snap) = &join.connection {
+        section = section.push(view_connected_players(snap));
+
         if snap.sessions.is_empty() {
             section = section.push(text("No active public sessions."));
         } else {
@@ -137,6 +139,33 @@ fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
     }
 
     section.into()
+}
+
+fn view_connected_players(snap: &crate::join::ConnectedServerSnapshot) -> Element<'_, Message> {
+    let mut online_block =
+        column![text(format!("Connected Players ({})", snap.online_players))].spacing(4);
+    if snap.players.is_empty() {
+        online_block = online_block.push(text("No players listed yet."));
+    } else {
+        for player in &snap.players {
+            let initials = avatar_initials(&player.display_name);
+            let you_tag = if player.peer_slot == snap.local_peer_slot && snap.local_peer_slot != 0 {
+                " (You)"
+            } else {
+                ""
+            };
+            let status_text = match (player.in_game, player.session_gid) {
+                (true, Some(gid)) => format!("In Session #{gid}"),
+                (true, None) => "In Game".to_owned(),
+                (false, _) => "In Lobby".to_owned(),
+            };
+            online_block = online_block.push(text(format!(
+                "({initials}) {}{you_tag} · {status_text}",
+                player.display_name
+            )));
+        }
+    }
+    container(online_block).padding(8).into()
 }
 
 fn view_connection_status(join: &JoinState) -> Element<'_, Message> {

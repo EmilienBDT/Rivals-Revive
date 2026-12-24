@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
 use rr_api_types::{
-    ServerEntry, ServerStatus, WireSessionPreference, WireSessionSummary, validate_password,
-    validate_server_name,
+    ServerEntry, ServerStatus, WireOnlinePlayer, WireSessionPreference, WireSessionSummary,
+    validate_password, validate_server_name,
 };
 use rr_client::{
     ClientError, ClientIdentity, ConnectedHostSession, HostConnectConfig, PublicServerListing,
@@ -30,6 +30,10 @@ pub const SERVERS_PER_PAGE: usize = 5;
 pub const DEFAULT_CUSTOM_LAUNCH_ARGS: &str = "-RenderDevice.VSyncEnable 0 -noborder -windowed";
 /// Automatic public directory refresh cadence (`60s` / `1 minute`).
 pub const PUBLIC_AUTO_REFRESH_SECS: u64 = 60;
+/// Silent automatic refresh cadence for the joined server's players and sessions (`5s`).
+pub const CONNECTED_AUTO_REFRESH_SECS: u64 = 5;
+/// Timeout applied when probing public servers over DERP relays.
+pub const PUBLIC_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cooldown enforced on every Refresh button to prevent spam.
 pub const REFRESH_COOLDOWN_SECS: u8 = 5;
 /// Duration the checkmark remains visible on copy buttons.
@@ -83,15 +87,32 @@ pub enum JoinConnectFailure {
     Error(String),
 }
 
+/// Refreshed lobby state returned by the connected host over `ControlRpc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedLobbyRefresh {
+    /// Current online players across the server.
+    pub online_players: u16,
+    /// Configured total server player limit (`0` = unlimited).
+    pub max_players: u16,
+    /// All currently connected players (lobby and in-game).
+    pub players: Vec<WireOnlinePlayer>,
+    /// Public sessions visible in the session browser.
+    pub sessions: Vec<WireSessionSummary>,
+}
+
 /// UI-ready snapshot of an active authenticated host connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedServerSnapshot {
     /// Connected server display name.
     pub server_name: String,
+    /// Local client's assigned `iroh` mesh peer slot.
+    pub local_peer_slot: u16,
     /// Current online players across the server.
     pub online_players: u16,
     /// Configured total server player limit (`0` = unlimited).
     pub max_players: u16,
+    /// All currently connected players (lobby and in-game).
+    pub players: Vec<WireOnlinePlayer>,
     /// Public sessions visible in the session browser.
     pub sessions: Vec<WireSessionSummary>,
     /// Whether the local `hosts` redirect is active.
@@ -151,8 +172,8 @@ pub enum JoinMessage {
     Disconnected,
     /// User clicked Refresh on the Session Browser.
     RefreshSessionsClicked,
-    /// Session browser refresh finished.
-    SessionsRefreshed(Result<Vec<WireSessionSummary>, String>),
+    /// Session browser and player list refresh finished.
+    SessionsRefreshed(Result<ConnectedLobbyRefresh, String>),
     /// User selected a session preference (`Auto`, existing `GID`, new public/private).
     SelectSession(SessionSelection),
     /// Optional new session name changed.
@@ -258,6 +279,8 @@ pub struct JoinState {
     pub connection: JoinConnectionStatus,
     /// Remaining cooldown seconds on the Session Browser Refresh button.
     pub sessions_refresh_cooldown_secs: u8,
+    /// Seconds remaining until the next silent connected lobby refresh.
+    pub connected_auto_refresh_countdown_secs: u64,
     /// Selected session preference before launching the game.
     pub selected_session: SessionSelection,
     /// Optional custom name when creating a new public or private session.
@@ -310,6 +333,7 @@ impl JoinState {
             copied_private_password_secs: 0,
             connection: JoinConnectionStatus::Disconnected,
             sessions_refresh_cooldown_secs: 0,
+            connected_auto_refresh_countdown_secs: CONNECTED_AUTO_REFRESH_SECS,
             selected_session: SessionSelection::Auto,
             new_session_name: String::new(),
             new_session_password: Zeroizing::new(String::new()),
@@ -395,19 +419,32 @@ impl JoinState {
         self.copied_new_session_password_secs =
             self.copied_new_session_password_secs.saturating_sub(1);
 
+        let mut effects = Vec::new();
+        if self.is_connected() {
+            if self.connected_auto_refresh_countdown_secs <= 1 {
+                self.connected_auto_refresh_countdown_secs = CONNECTED_AUTO_REFRESH_SECS;
+                effects.push(JoinEffect::RefreshSessions);
+            } else {
+                self.connected_auto_refresh_countdown_secs =
+                    self.connected_auto_refresh_countdown_secs.saturating_sub(1);
+            }
+        } else {
+            self.connected_auto_refresh_countdown_secs = CONNECTED_AUTO_REFRESH_SECS;
+        }
+
         if self.public_auto_refresh_countdown_secs <= 1 {
             self.public_auto_refresh_countdown_secs = PUBLIC_AUTO_REFRESH_SECS;
             if !self.loading_public {
                 self.loading_public = true;
-                return vec![JoinEffect::FetchPublicDirectory {
+                effects.push(JoinEffect::FetchPublicDirectory {
                     worker_base_url: worker_base_url.to_owned(),
-                }];
+                });
             }
         } else {
             self.public_auto_refresh_countdown_secs =
                 self.public_auto_refresh_countdown_secs.saturating_sub(1);
         }
-        Vec::new()
+        effects
     }
 
     /// Applies one [`JoinMessage`] and returns requested side effects.
@@ -613,6 +650,7 @@ impl JoinState {
                 self.launch_feedback.clone_from(&snap.hosts_warning);
                 self.connection = JoinConnectionStatus::Connected(snap);
                 self.selected_session = SessionSelection::Auto;
+                self.connected_auto_refresh_countdown_secs = CONNECTED_AUTO_REFRESH_SECS;
                 vec![JoinEffect::SetTrayStatus(TrayStatus::Connected)]
             }
             Err(failure) => {
@@ -640,17 +678,21 @@ impl JoinState {
             return Vec::new();
         }
         self.sessions_refresh_cooldown_secs = REFRESH_COOLDOWN_SECS;
+        self.connected_auto_refresh_countdown_secs = CONNECTED_AUTO_REFRESH_SECS;
         vec![JoinEffect::RefreshSessions]
     }
 
     fn handle_sessions_refreshed(
         &mut self,
-        res: Result<Vec<WireSessionSummary>, String>,
+        res: Result<ConnectedLobbyRefresh, String>,
     ) -> Vec<JoinEffect> {
         match res {
-            Ok(sessions) => {
+            Ok(refreshed) => {
                 if let JoinConnectionStatus::Connected(snap) = &mut self.connection {
-                    snap.sessions = sessions;
+                    snap.online_players = refreshed.online_players;
+                    snap.max_players = refreshed.max_players;
+                    snap.players = refreshed.players;
+                    snap.sessions = refreshed.sessions;
                 }
             }
             Err(err) => {
@@ -802,8 +844,12 @@ impl JoinRuntime {
             .map_err(|err| err.user_summary())?;
 
         if let Ok(probe_node) = IrohNode::bind(IrohNodeConfig::default()).await {
-            let results =
-                ping_public_servers(&probe_node, &resp.servers, BatchPingConfig::default()).await;
+            let _ = probe_node.wait_online().await;
+            let ping_cfg = BatchPingConfig {
+                timeout: PUBLIC_PING_TIMEOUT,
+                ..BatchPingConfig::default()
+            };
+            let results = ping_public_servers(&probe_node, &resp.servers, ping_cfg).await;
             probe_node.close().await;
             let listings = resp
                 .servers
@@ -844,6 +890,9 @@ impl JoinRuntime {
         let node = IrohNode::bind(IrohNodeConfig::default())
             .await
             .map_err(|err| JoinConnectFailure::Error(err.to_string()))?;
+        if let Err(err) = node.wait_online().await {
+            tracing::warn!(error = %err, "iroh endpoint did not finish relay registration before public connect");
+        }
         let session = match ConnectedHostSession::connect_public(
             &node,
             &entry,
@@ -881,6 +930,9 @@ impl JoinRuntime {
         let node = IrohNode::bind(IrohNodeConfig::default())
             .await
             .map_err(|err| JoinConnectFailure::Error(err.to_string()))?;
+        if let Err(err) = node.wait_online().await {
+            tracing::warn!(error = %err, "iroh endpoint did not finish relay registration before private connect");
+        }
         let session = match ConnectedHostSession::connect_private(
             &worker,
             &node,
@@ -912,22 +964,28 @@ impl JoinRuntime {
         let snap = match state {
             rr_client::ClientConnectionState::Connected {
                 server_name,
+                peer_slot,
                 online_players,
                 max_players,
+                players,
                 sessions,
                 ..
             } => ConnectedServerSnapshot {
                 server_name,
+                local_peer_slot: peer_slot,
                 online_players,
                 max_players,
+                players,
                 sessions,
                 hosts_redirect_active,
                 hosts_warning,
             },
             _ => ConnectedServerSnapshot {
                 server_name: session.server_name().to_owned(),
+                local_peer_slot: 0,
                 online_players: 0,
                 max_players: 0,
+                players: Vec::new(),
                 sessions: Vec::new(),
                 hosts_redirect_active,
                 hosts_warning,
@@ -946,21 +1004,27 @@ impl JoinRuntime {
         Ok(snap)
     }
 
-    /// Queries the connected host for active public `AllDrive` sessions.
+    /// Queries the connected host for live counts, connected players, and public sessions.
     ///
     /// # Errors
     ///
     /// Returns a user-safe error string if not connected or RPC fails.
-    pub async fn refresh_sessions(&self) -> Result<Vec<WireSessionSummary>, String> {
+    pub async fn refresh_sessions(&self) -> Result<ConnectedLobbyRefresh, String> {
         let guard = self.active.lock().await;
         let active = guard
             .as_ref()
             .ok_or_else(|| "Not connected to any server.".to_owned())?;
-        active
+        let (online_players, max_players, players, sessions) = active
             .session
-            .refresh_sessions()
+            .refresh_lobby_snapshot()
             .await
-            .map_err(|err| err.user_summary())
+            .map_err(|err| err.user_summary())?;
+        Ok(ConnectedLobbyRefresh {
+            online_players,
+            max_players,
+            players,
+            sessions,
+        })
     }
 
     /// Sends the one-shot session routing preference and optional session name/password.

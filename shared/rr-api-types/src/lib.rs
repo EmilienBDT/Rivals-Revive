@@ -11,7 +11,8 @@ pub mod validation;
 
 pub use control::{
     ClientHandshakePayload, ControlRequest, ControlResponse, MAX_CONTROL_RPC_BYTES, MAX_DLC_ID_LEN,
-    MAX_HANDSHAKE_DLCS, WireSessionPlayer, WireSessionPreference, WireSessionSummary,
+    MAX_HANDSHAKE_DLCS, WireOnlinePlayer, WireSessionPlayer, WireSessionPreference,
+    WireSessionSummary,
 };
 pub use error::{ApiError, ApiErrorCode, ValidationError};
 pub use server::{

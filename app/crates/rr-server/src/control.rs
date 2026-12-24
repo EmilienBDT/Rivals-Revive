@@ -28,15 +28,31 @@ pub const IROH_CLOSE_CODE_PROTOCOL_MISMATCH: u32 = 4004;
 
 const MAX_AVATAR_BASE64_LEN: usize = (MAX_AVATAR_BYTES * 4) / 3 + 16;
 
+/// Optional callback invoked with updated `(online_players, active_sessions)`
+/// after a control RPC mutates lobby state (for example on client handshake).
+pub type LobbyCountersCallback = Arc<dyn Fn(u16, u16) + Send + Sync>;
+
 /// Builds the host [`ControlRpcHandler`] bound to `server_name` and the shared [`LobbyManager`].
 #[must_use]
 pub fn build_control_rpc_handler(
     server_name: String,
     lobby: Arc<Mutex<LobbyManager>>,
 ) -> ControlRpcHandler {
+    build_control_rpc_handler_with_counters(server_name, lobby, None)
+}
+
+/// Builds the host [`ControlRpcHandler`] bound to `server_name`, [`LobbyManager`],
+/// and an optional callback mirroring live `(online_players, active_sessions)` counts.
+#[must_use]
+pub fn build_control_rpc_handler_with_counters(
+    server_name: String,
+    lobby: Arc<Mutex<LobbyManager>>,
+    counters_cb: Option<LobbyCountersCallback>,
+) -> ControlRpcHandler {
     Arc::new(move |ctx: PeerControlContext, raw_payload: Vec<u8>| {
         let server_name = server_name.clone();
         let lobby = Arc::clone(&lobby);
+        let counters_cb = counters_cb.clone();
         Box::pin(async move {
             let req: ControlRequest = match serde_json::from_slice(&raw_payload) {
                 Ok(req) => req,
@@ -46,7 +62,7 @@ pub fn build_control_rpc_handler(
                     });
                 }
             };
-            dispatch_request(&server_name, &lobby, ctx, req).await
+            dispatch_request(&server_name, &lobby, counters_cb.as_ref(), ctx, req).await
         })
     })
 }
@@ -54,12 +70,13 @@ pub fn build_control_rpc_handler(
 async fn dispatch_request(
     server_name: &str,
     lobby: &Arc<Mutex<LobbyManager>>,
+    counters_cb: Option<&LobbyCountersCallback>,
     ctx: PeerControlContext,
     req: ControlRequest,
 ) -> ControlRpcOutcome {
     match req {
         ControlRequest::Handshake(payload) => {
-            handle_handshake(server_name, lobby, ctx, payload).await
+            handle_handshake(server_name, lobby, counters_cb, ctx, payload).await
         }
         ControlRequest::ListSessions => handle_list_sessions(lobby).await,
         ControlRequest::SetJoinPreference {
@@ -88,6 +105,7 @@ async fn dispatch_request(
 async fn handle_handshake(
     server_name: &str,
     lobby: &Arc<Mutex<LobbyManager>>,
+    counters_cb: Option<&LobbyCountersCallback>,
     ctx: PeerControlContext,
     payload: rr_api_types::ClientHandshakePayload,
 ) -> ControlRpcOutcome {
@@ -132,19 +150,26 @@ async fn handle_handshake(
             max_players,
             active_sessions,
             public_sessions,
-        } => encode_reply(&ControlResponse::HandshakeAllowed {
-            server_name: server_name.to_owned(),
-            assigned_uid,
-            peer_slot: ctx.peer_slot,
-            online_players,
-            max_players,
-            active_sessions,
-            sessions: public_sessions
-                .iter()
-                .map(session_summary_to_wire)
-                .collect(),
-            avatar_accepted,
-        }),
+            players,
+        } => {
+            if let Some(cb) = counters_cb {
+                cb(online_players, active_sessions);
+            }
+            encode_reply(&ControlResponse::HandshakeAllowed {
+                server_name: server_name.to_owned(),
+                assigned_uid,
+                peer_slot: ctx.peer_slot,
+                online_players,
+                max_players,
+                active_sessions,
+                players,
+                sessions: public_sessions
+                    .iter()
+                    .map(session_summary_to_wire)
+                    .collect(),
+                avatar_accepted,
+            })
+        }
         HandshakeAdmission::Banned {
             ea_account_id,
             reason,
@@ -165,12 +190,13 @@ async fn handle_handshake(
 }
 
 async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOutcome {
-    let (online_players, max_players, active_sessions, public_sessions) = {
+    let (online_players, max_players, active_sessions, players, public_sessions) = {
         let mgr = lobby.lock().await;
         (
             mgr.online_count(),
             mgr.server_max_players(),
             mgr.active_session_count(),
+            mgr.list_online_players(),
             mgr.list_public_sessions(),
         )
     };
@@ -178,6 +204,7 @@ async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOut
         online_players,
         max_players,
         active_sessions,
+        players,
         sessions: public_sessions
             .iter()
             .map(session_summary_to_wire)

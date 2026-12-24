@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{RwLock, Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -226,6 +226,37 @@ impl PeerMeshRouter {
     }
 }
 
+/// Thread-safe registry mapping local ephemeral TCP source ports dialed by
+/// [`HostConnectionDemux`] toward the `Blaze` listener to their originating
+/// `iroh` mesh `peer_slot`.
+#[derive(Debug, Default)]
+pub struct BlazePeerRegistry {
+    ports: RwLock<BTreeMap<u16, u16>>,
+}
+
+impl BlazePeerRegistry {
+    /// Creates an empty [`BlazePeerRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Associates a local ephemeral TCP source port with `peer_slot`.
+    pub async fn register(&self, local_port: u16, peer_slot: u16) {
+        self.ports.write().await.insert(local_port, peer_slot);
+    }
+
+    /// Removes a local ephemeral TCP source port mapping after stream completion.
+    pub async fn unregister(&self, local_port: u16) {
+        self.ports.write().await.remove(&local_port);
+    }
+
+    /// Looks up the `iroh` mesh `peer_slot` owning the given TCP source port.
+    pub async fn lookup(&self, local_port: u16) -> Option<u16> {
+        self.ports.read().await.get(&local_port).copied()
+    }
+}
+
 /// Active host-side demultiplexer attached to one connected peer `iroh` connection.
 #[derive(Debug)]
 pub struct HostConnectionDemux {
@@ -266,6 +297,25 @@ impl HostConnectionDemux {
         mesh: Arc<PeerMeshRouter>,
         control_handler: Option<ControlRpcHandler>,
     ) -> Result<Self, NetworkError> {
+        Self::spawn_for_peer_with_registry(peer_slot, conn, config, mesh, control_handler, None)
+            .await
+    }
+
+    /// Registers `conn` under `peer_slot` in `mesh` and spawns stream, optional
+    /// control-RPC, `Blaze` source-port attribution, and datagram demultiplexing tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::BindFailed`] if binding the optional local gameplay
+    /// forwarding socket fails.
+    pub async fn spawn_for_peer_with_registry(
+        peer_slot: u16,
+        conn: Connection,
+        config: HostDemuxConfig,
+        mesh: Arc<PeerMeshRouter>,
+        control_handler: Option<ControlRpcHandler>,
+        blaze_registry: Option<Arc<BlazePeerRegistry>>,
+    ) -> Result<Self, NetworkError> {
         let host_udp = if config.targets.gameplay_udp.is_some() {
             let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
             let sock = UdpSocket::bind(addr)
@@ -287,6 +337,7 @@ impl HostConnectionDemux {
             permits,
             Arc::clone(&mesh),
             control_handler,
+            blaze_registry,
             shutdown_rx.clone(),
         );
         let dgram_task = spawn_datagram_demux(
@@ -316,6 +367,7 @@ impl HostConnectionDemux {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stream_demux(
     peer_slot: u16,
     conn: Connection,
@@ -323,6 +375,7 @@ fn spawn_stream_demux(
     permits: Arc<Semaphore>,
     mesh: Arc<PeerMeshRouter>,
     control_handler: Option<ControlRpcHandler>,
+    blaze_registry: Option<Arc<BlazePeerRegistry>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -341,10 +394,11 @@ fn spawn_stream_demux(
                     let conn_c = conn.clone();
                     let mesh_c = Arc::clone(&mesh);
                     let handler_c = control_handler.clone();
+                    let reg_c = blaze_registry.clone();
                     children.retain(|h| !h.is_finished());
                     children.push(tokio::spawn(async move {
                         let _permit = permit;
-                        handle_stream(peer_slot, conn_c, send, recv, config, mesh_c, handler_c).await;
+                        handle_stream(peer_slot, conn_c, send, recv, config, mesh_c, handler_c, reg_c).await;
                     }));
                 }
             }
@@ -355,6 +409,7 @@ fn spawn_stream_demux(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     peer_slot: u16,
     conn: Connection,
@@ -363,6 +418,7 @@ async fn handle_stream(
     config: HostDemuxConfig,
     mesh: Arc<PeerMeshRouter>,
     control_handler: Option<ControlRpcHandler>,
+    blaze_registry: Option<Arc<BlazePeerRegistry>>,
 ) {
     let Ok(header) = read_stream_header(&mut recv).await else {
         return;
@@ -373,7 +429,15 @@ async fn handle_stream(
             forward_tcp(targets.redirector_tcp, config.connect_timeout, send, recv).await;
         }
         TunnelChannel::BlazeTcp => {
-            forward_tcp(targets.blaze_tcp, config.connect_timeout, send, recv).await;
+            forward_blaze_tcp(
+                targets.blaze_tcp,
+                config.connect_timeout,
+                peer_slot,
+                blaze_registry,
+                send,
+                recv,
+            )
+            .await;
         }
         TunnelChannel::QosHttpTcp => {
             forward_tcp(targets.qos_http_tcp, config.connect_timeout, send, recv).await;
@@ -438,6 +502,48 @@ async fn forward_tcp(target: SocketAddr, timeout: Duration, send: SendStream, re
         return;
     };
     let _ = pump_tcp_and_quic(tcp, send, recv).await;
+}
+
+async fn forward_blaze_tcp(
+    target: SocketAddr,
+    timeout: Duration,
+    peer_slot: u16,
+    blaze_registry: Option<Arc<BlazePeerRegistry>>,
+    send: SendStream,
+    recv: RecvStream,
+) {
+    let Some(registry) = blaze_registry else {
+        forward_tcp(target, timeout, send, recv).await;
+        return;
+    };
+    if !target.is_ipv4() {
+        forward_tcp(target, timeout, send, recv).await;
+        return;
+    }
+    let Ok(socket) = TcpSocket::new_v4() else {
+        return;
+    };
+    let bind_ip = if target.ip().is_loopback() {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    if socket
+        .bind(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0)))
+        .is_err()
+    {
+        return;
+    }
+    let Ok(local_addr) = socket.local_addr() else {
+        return;
+    };
+    let local_port = local_addr.port();
+    // Register BEFORE connect so the Blaze accept loop observes the peer slot with zero race.
+    registry.register(local_port, peer_slot).await;
+    if let Ok(Ok(tcp)) = tokio::time::timeout(timeout, socket.connect(target)).await {
+        let _ = pump_tcp_and_quic(tcp, send, recv).await;
+    }
+    registry.unregister(local_port).await;
 }
 
 async fn forward_qos_udp(

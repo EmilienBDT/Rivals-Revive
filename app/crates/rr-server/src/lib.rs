@@ -19,8 +19,9 @@ pub mod worker_sync;
 
 pub use cli::{CliAction, HEADLESS_USAGE, HeadlessCliArgs};
 pub use control::{
-    IROH_CLOSE_CODE_PROTOCOL_MISMATCH, IROH_CLOSE_CODE_SERVER_FULL, build_control_rpc_handler,
-    session_summary_to_wire, wire_pref_to_protocol,
+    IROH_CLOSE_CODE_PROTOCOL_MISMATCH, IROH_CLOSE_CODE_SERVER_FULL, LobbyCountersCallback,
+    build_control_rpc_handler, build_control_rpc_handler_with_counters, session_summary_to_wire,
+    wire_pref_to_protocol,
 };
 pub use error::{ErrorActionability, PortBlocker, PortProtocol, ServerError, UserRemediation};
 pub use lifecycle::{LifecycleSnapshot, ShutdownToken, StartupPhase};

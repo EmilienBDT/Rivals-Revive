@@ -12,9 +12,9 @@ pub mod latency;
 pub mod route;
 
 pub use bridge::{
-    BROADCAST_SLOT, BoundBridgeAddrs, BridgePorts, ClientBridgeConfig, ClientLoopbackBridge,
-    ControlRpcFuture, ControlRpcHandler, ControlRpcOutcome, GameplayDatagram, HOST_SLOT,
-    HostConnectionDemux, HostDemuxConfig, HostUpstreamTargets, MAX_CONTROL_RPC_BYTES,
+    BROADCAST_SLOT, BlazePeerRegistry, BoundBridgeAddrs, BridgePorts, ClientBridgeConfig,
+    ClientLoopbackBridge, ControlRpcFuture, ControlRpcHandler, ControlRpcOutcome, GameplayDatagram,
+    HOST_SLOT, HostConnectionDemux, HostDemuxConfig, HostUpstreamTargets, MAX_CONTROL_RPC_BYTES,
     PeerControlContext, PeerMeshRouter, StreamHeader, TunnelChannel, read_framed_message,
     write_framed_message, write_stream_header,
 };

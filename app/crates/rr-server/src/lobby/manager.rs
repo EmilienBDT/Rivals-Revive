@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use rr_api_types::{DEFAULT_MAX_PLAYERS, is_server_full};
+use rr_api_types::{DEFAULT_MAX_PLAYERS, WireOnlinePlayer, is_server_full};
 use rr_core::AppPaths;
 use rr_protocol::blaze::{
     BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, CMD_AUTH_LIST_USER_ENTITLEMENTS2,
@@ -228,6 +228,8 @@ pub enum HandshakeAdmission {
         active_sessions: u16,
         /// Active public sessions visible in the in-app session browser.
         public_sessions: Vec<SessionSummary>,
+        /// All currently connected players (lobby and in-game).
+        players: Vec<WireOnlinePlayer>,
     },
     /// Client matches an active persistent ban entry.
     Banned {
@@ -254,6 +256,20 @@ struct StoredHandshakeMeta {
     dlc_count: usize,
 }
 
+#[derive(Debug, Clone)]
+struct ConnectedLobbyPeer {
+    peer_slot: u16,
+    ea_account_id: Option<String>,
+    persona_id: Option<i64>,
+    display_name: String,
+    has_avatar: bool,
+    avatar_sha256: Option<String>,
+    iroh_endpoint_id: String,
+    route_mode: PeerRouteMode,
+    dlc_count: usize,
+    connected_at_unix: i64,
+}
+
 #[derive(Debug)]
 struct OnlinePlayerRecord {
     info: ConnectedPlayerInfo,
@@ -272,9 +288,13 @@ pub struct LobbyManager {
     profile_store: Option<LobbyProfileStore>,
     known_profiles: BTreeMap<i64, KnownPlayerProfile>,
     online_players: BTreeMap<i64, OnlinePlayerRecord>,
+    connected_lobby_peers: BTreeMap<u16, ConnectedLobbyPeer>,
     pending_preferences: BTreeMap<i64, SessionJoinPreference>,
+    pending_preferences_by_slot: BTreeMap<u16, SessionJoinPreference>,
     pending_creation_options: BTreeMap<i64, SessionCreationOptions>,
+    pending_creation_options_by_slot: BTreeMap<u16, SessionCreationOptions>,
     pending_handshakes_by_persona: BTreeMap<i64, StoredHandshakeMeta>,
+    pending_handshakes_by_slot: BTreeMap<u16, PreBlazeHandshakeInput>,
     peer_slot_identities: BTreeMap<u16, Option<i64>>,
     ban_list: BanList,
     moderation_history: VecDeque<ModerationEvent>,
@@ -366,9 +386,13 @@ impl LobbyManager {
             profile_store,
             known_profiles,
             online_players: BTreeMap::new(),
+            connected_lobby_peers: BTreeMap::new(),
             pending_preferences: BTreeMap::new(),
+            pending_preferences_by_slot: BTreeMap::new(),
             pending_creation_options: BTreeMap::new(),
+            pending_creation_options_by_slot: BTreeMap::new(),
             pending_handshakes_by_persona: BTreeMap::new(),
+            pending_handshakes_by_slot: BTreeMap::new(),
             peer_slot_identities: BTreeMap::new(),
             ban_list,
             moderation_history: VecDeque::new(),
@@ -389,10 +413,59 @@ impl LobbyManager {
         self.config.server_max_players
     }
 
-    /// Returns the number of currently online players across all sessions.
+    /// Returns the number of currently online players across lobby and sessions
+    /// (deduplicated so a player transitioning from lobby to in-game is counted once).
     #[must_use]
     pub fn online_count(&self) -> u16 {
-        u16::try_from(self.online_players.len()).unwrap_or(u16::MAX)
+        let mut count = self.online_players.len();
+        for peer in self.connected_lobby_peers.values() {
+            if !self.lobby_peer_is_in_game(peer) {
+                count += 1;
+            }
+        }
+        u16::try_from(count).unwrap_or(u16::MAX)
+    }
+
+    fn lobby_peer_is_in_game(&self, peer: &ConnectedLobbyPeer) -> bool {
+        self.online_players.values().any(|rec| {
+            rec.info.peer_slot == Some(peer.peer_slot)
+                || (peer.persona_id.is_some()
+                    && (Some(rec.info.uid) == peer.persona_id
+                        || rec.info.persona_id == peer.persona_id))
+        })
+    }
+
+    /// Returns the deduplicated list of currently connected players (lobby and in-game).
+    #[must_use]
+    pub fn list_online_players(&self) -> Vec<WireOnlinePlayer> {
+        let mut out = Vec::with_capacity(self.online_players.len() + self.connected_lobby_peers.len());
+        for (&uid, rec) in &self.online_players {
+            out.push(WireOnlinePlayer {
+                peer_slot: rec.info.peer_slot.unwrap_or(0),
+                uid: Some(uid),
+                display_name: rec.info.display_name.clone(),
+                in_game: true,
+                session_gid: rec.info.current_session_gid,
+            });
+        }
+        for peer in self.connected_lobby_peers.values() {
+            if self.lobby_peer_is_in_game(peer) {
+                continue;
+            }
+            out.push(WireOnlinePlayer {
+                peer_slot: peer.peer_slot,
+                uid: peer.persona_id,
+                display_name: peer.display_name.clone(),
+                in_game: false,
+                session_gid: None,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.peer_slot
+                .cmp(&b.peer_slot)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        out
     }
 
     /// Returns the number of currently active `AllDrive` sessions.
@@ -431,6 +504,7 @@ impl LobbyManager {
 
     /// Evaluates a pre-`Blaze` encrypted `iroh` client handshake, persisting optional
     /// identity, DLC count, and JPEG avatar metadata when allowed.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_client_handshake(
         &mut self,
         input: PreBlazeHandshakeInput,
@@ -456,25 +530,42 @@ impl LobbyManager {
         let display_name = rr_api_types::sanitize_player_name(&input.display_name)
             .unwrap_or_else(|_| "Racer".to_owned());
         let dlc_count = input.installed_dlcs.len();
-        self.peer_slot_identities
-            .insert(input.peer_slot, input.persona_id);
+        let peer_slot = input.peer_slot;
+        let persona_id = input.persona_id;
+        let already_in_lobby = self.connected_lobby_peers.contains_key(&peer_slot);
+        let already_in_game = persona_id.is_some_and(|uid| self.online_players.contains_key(&uid))
+            || self
+                .online_players
+                .values()
+                .any(|r| r.info.peer_slot == Some(peer_slot));
+
+        self.peer_slot_identities.insert(peer_slot, persona_id);
 
         let mut avatar_accepted = false;
-        if let Some(uid) = input.persona_id {
-            if let Some(bytes) = input.avatar_bytes {
+        let mut avatar_sha256 = None;
+        if let Some(uid) = persona_id {
+            if let Some(bytes) = input.avatar_bytes.clone() {
                 match self.store_player_avatar(uid, bytes) {
-                    Ok(_) => avatar_accepted = true,
+                    Ok(digest) => {
+                        avatar_accepted = true;
+                        avatar_sha256 = Some(digest);
+                    }
                     Err(err) => {
                         tracing::warn!(uid, error = %err, "rejected invalid handshake avatar");
                     }
                 }
             } else if input.remove_avatar {
                 let _ = self.remove_player_avatar(uid);
+            } else {
+                avatar_sha256 = self
+                    .known_profiles
+                    .get(&uid)
+                    .and_then(|p| p.avatar_sha256.clone());
             }
             self.record_handshake_profile(
                 uid,
                 input.ea_account_id.as_deref(),
-                display_name,
+                display_name.clone(),
                 dlc_count,
                 now_secs,
             );
@@ -484,28 +575,62 @@ impl LobbyManager {
                     ea_account_id: input.ea_account_id.clone(),
                     iroh_endpoint_id: input.iroh_endpoint_id.clone(),
                     route_mode: input.route_mode,
-                    peer_slot: input.peer_slot,
+                    peer_slot,
                     dlc_count,
                 },
             );
             self.update_peer_metadata(
                 uid,
                 PlayerPeerMetadata {
-                    ea_account_id: input.ea_account_id,
-                    iroh_endpoint_id: Some(input.iroh_endpoint_id),
+                    ea_account_id: input.ea_account_id.clone(),
+                    iroh_endpoint_id: Some(input.iroh_endpoint_id.clone()),
                     route_mode: input.route_mode,
-                    peer_slot: Some(input.peer_slot),
+                    peer_slot: Some(peer_slot),
                 },
             );
         }
 
+        self.pending_handshakes_by_slot.insert(
+            peer_slot,
+            PreBlazeHandshakeInput {
+                display_name: display_name.clone(),
+                ..input.clone()
+            },
+        );
+        self.connected_lobby_peers.insert(
+            peer_slot,
+            ConnectedLobbyPeer {
+                peer_slot,
+                ea_account_id: input.ea_account_id,
+                persona_id,
+                display_name: display_name.clone(),
+                has_avatar: avatar_accepted || avatar_sha256.is_some(),
+                avatar_sha256,
+                iroh_endpoint_id: input.iroh_endpoint_id,
+                route_mode: input.route_mode,
+                dlc_count,
+                connected_at_unix: now_secs,
+            },
+        );
+
+        if !already_in_lobby && !already_in_game {
+            let online_players = self.online_count();
+            self.emit_activity(ActivityEvent::PlayerJoinedServer {
+                uid: persona_id.unwrap_or(-i64::from(peer_slot)),
+                display_name,
+                online_players,
+                at_unix: now_secs,
+            });
+        }
+
         HandshakeAdmission::Allowed {
-            assigned_uid: input.persona_id,
+            assigned_uid: persona_id,
             avatar_accepted,
             online_players: self.online_count(),
             max_players: self.config.server_max_players,
             active_sessions: self.active_session_count(),
             public_sessions: self.list_public_sessions(),
+            players: self.list_online_players(),
         }
     }
 
@@ -556,6 +681,98 @@ impl LobbyManager {
         )
     }
 
+    /// Pre-populates a new `Blaze` TCP session using the identity transmitted by
+    /// `peer_slot` during its encrypted `iroh` `ControlRequest::Handshake`.
+    pub fn attach_blaze_peer(&self, peer_slot: u16, session: &mut BlazeSessionState) {
+        let Some(hs) = self.pending_handshakes_by_slot.get(&peer_slot) else {
+            return;
+        };
+        if session.persona.is_none() {
+            session.persona = Some(hs.display_name.clone());
+        }
+        if let Some(pid) = hs.persona_id {
+            if session.persona_id.is_none() {
+                session.persona_id = Some(pid);
+            }
+            if session.uid.is_none() {
+                session.uid = Some(pid);
+            }
+        }
+    }
+
+    /// Associates an authenticated `Blaze` UID with its originating `iroh` `peer_slot`
+    /// and transfers any handshake metadata (EA ID, endpoint ID, route mode, DLC count).
+    pub fn link_uid_to_peer_slot(&mut self, uid: i64, peer_slot: u16) {
+        let hs = self.pending_handshakes_by_slot.get(&peer_slot).cloned();
+        if let Some(record) = self.online_players.get_mut(&uid) {
+            record.info.peer_slot = Some(peer_slot);
+            if let Some(ref input) = hs {
+                if record.info.ea_account_id.is_none() {
+                    record.info.ea_account_id.clone_from(&input.ea_account_id);
+                }
+                if record.info.iroh_endpoint_id.is_none() {
+                    record.info.iroh_endpoint_id = Some(input.iroh_endpoint_id.clone());
+                }
+                if record.info.route_mode == PeerRouteMode::Unknown {
+                    record.info.route_mode = input.route_mode;
+                }
+                record.info.dlc_count = record.info.dlc_count.max(input.installed_dlcs.len());
+            }
+        }
+        self.peer_slot_identities
+            .entry(peer_slot)
+            .and_modify(|existing| {
+                if existing.is_none() {
+                    *existing = Some(uid);
+                }
+            })
+            .or_insert(Some(uid));
+        if let Some(input) = hs
+            && let Some(bytes) = input.avatar_bytes
+            && self.bytevault.picture(uid).is_none()
+        {
+            let _ = self.store_player_avatar(uid, bytes);
+        }
+    }
+
+    /// Removes a disconnected `iroh` peer slot from the pre-Blaze lobby registry and
+    /// cleans up any linked `Blaze` player session if still present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if removing a linked session triggers an error.
+    pub fn disconnect_peer_slot(
+        &mut self,
+        peer_slot: u16,
+        now_secs: i64,
+    ) -> Result<(Vec<TargetedNotification>, Vec<i64>), ServerError> {
+        let lobby_peer = self.connected_lobby_peers.remove(&peer_slot);
+        let _ = self.pending_handshakes_by_slot.remove(&peer_slot);
+        let _ = self.pending_preferences_by_slot.remove(&peer_slot);
+        let _ = self.pending_creation_options_by_slot.remove(&peer_slot);
+        let _ = self.peer_slot_identities.remove(&peer_slot);
+
+        let linked_uid = self
+            .online_players
+            .iter()
+            .find(|(_, rec)| rec.info.peer_slot == Some(peer_slot))
+            .map(|(&uid, _)| uid);
+        if let Some(uid) = linked_uid {
+            return self.disconnect_player(uid, now_secs);
+        }
+
+        if let Some(peer) = lobby_peer {
+            let online_players = self.online_count();
+            self.emit_activity(ActivityEvent::PlayerLeftServer {
+                uid: peer.persona_id.unwrap_or(-i64::from(peer_slot)),
+                display_name: peer.display_name,
+                online_players,
+                at_unix: now_secs,
+            });
+        }
+        Ok((Vec::new(), Vec::new()))
+    }
+
     /// Sets the one-shot [`SessionJoinPreference`] and optional session creation metadata
     /// for the identity resolved from `persona_id` (falling back to `peer_slot`).
     pub fn set_join_preference_with_options_for_peer(
@@ -565,17 +782,33 @@ impl LobbyManager {
         preference: SessionJoinPreference,
         options: SessionCreationOptions,
     ) -> bool {
+        let is_create = matches!(
+            preference,
+            SessionJoinPreference::CreateNewPublic | SessionJoinPreference::CreateNewPrivate
+        );
         let target =
             persona_id.or_else(|| self.peer_slot_identities.get(&peer_slot).copied().flatten());
         if let Some(uid) = target {
             self.set_join_preference(uid, preference);
-            if matches!(
-                preference,
-                SessionJoinPreference::CreateNewPublic | SessionJoinPreference::CreateNewPrivate
-            ) {
+            if is_create {
                 self.pending_creation_options.insert(uid, options);
             } else {
                 self.pending_creation_options.remove(&uid);
+            }
+            true
+        } else if self.connected_lobby_peers.contains_key(&peer_slot) {
+            if preference == SessionJoinPreference::Auto {
+                self.pending_preferences_by_slot.remove(&peer_slot);
+                self.pending_creation_options_by_slot.remove(&peer_slot);
+            } else {
+                self.pending_preferences_by_slot
+                    .insert(peer_slot, preference);
+                if is_create {
+                    self.pending_creation_options_by_slot
+                        .insert(peer_slot, options);
+                } else {
+                    self.pending_creation_options_by_slot.remove(&peer_slot);
+                }
             }
             true
         } else {
@@ -1208,11 +1441,30 @@ impl LobbyManager {
     /// Builds a complete real-time [`LobbySnapshot`] of players and sessions.
     #[must_use]
     pub fn snapshot(&self) -> LobbySnapshot {
-        let players = self
+        let mut players: Vec<ConnectedPlayerInfo> = self
             .online_players
             .values()
             .map(|r| r.info.clone())
             .collect();
+        for peer in self.connected_lobby_peers.values() {
+            if self.lobby_peer_is_in_game(peer) {
+                continue;
+            }
+            players.push(ConnectedPlayerInfo {
+                uid: peer.persona_id.unwrap_or(-i64::from(peer.peer_slot)),
+                ea_account_id: peer.ea_account_id.clone(),
+                persona_id: peer.persona_id,
+                display_name: peer.display_name.clone(),
+                has_avatar: peer.has_avatar,
+                avatar_sha256: peer.avatar_sha256.clone(),
+                iroh_endpoint_id: Some(peer.iroh_endpoint_id.clone()),
+                route_mode: peer.route_mode,
+                peer_slot: Some(peer.peer_slot),
+                current_session_gid: None,
+                dlc_count: peer.dlc_count,
+                connected_at_unix: peer.connected_at_unix,
+            });
+        }
         let sessions = self.build_session_summaries(false);
         LobbySnapshot {
             online_players: self.online_count(),
@@ -1239,6 +1491,10 @@ impl LobbyManager {
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
             // One-shot preference: consumed immediately so in-game `Find new session`
             // reverts cleanly to native `AGAM.GIDL` matchmaking.
+            let peer_slot = self
+                .online_players
+                .get(&caller_uid)
+                .and_then(|r| r.info.peer_slot);
             let pref = self
                 .pending_preferences
                 .remove(&caller_uid)
@@ -1246,6 +1502,9 @@ impl LobbyManager {
                     session
                         .persona_id
                         .and_then(|pid| self.pending_preferences.remove(&pid))
+                })
+                .or_else(|| {
+                    peer_slot.and_then(|slot| self.pending_preferences_by_slot.remove(&slot))
                 })
                 .unwrap_or_default();
             let options = self
@@ -1255,6 +1514,9 @@ impl LobbyManager {
                     session
                         .persona_id
                         .and_then(|pid| self.pending_creation_options.remove(&pid))
+                })
+                .or_else(|| {
+                    peer_slot.and_then(|slot| self.pending_creation_options_by_slot.remove(&slot))
                 })
                 .unwrap_or_default();
             let (msid, _gid, notes) = self
@@ -1350,6 +1612,7 @@ impl LobbyManager {
             .cloned()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn sync_authenticated_player(
         &mut self,
         uid: i64,
@@ -1378,6 +1641,13 @@ impl LobbyManager {
         let avatar_sha256 = existing_profile.and_then(|p| p.avatar_sha256.clone());
 
         let is_new_online = !self.online_players.contains_key(&uid);
+        let already_counted_in_lobby = handshake_meta
+            .as_ref()
+            .is_some_and(|m| self.connected_lobby_peers.contains_key(&m.peer_slot))
+            || self.connected_lobby_peers.values().any(|p| {
+                p.persona_id == Some(uid)
+                    || (session.persona_id.is_some() && p.persona_id == session.persona_id)
+            });
         let record = self
             .online_players
             .entry(uid)
@@ -1422,7 +1692,7 @@ impl LobbyManager {
         if let Some(tx) = disconnect_tx {
             record.disconnect_tx = Some(tx.clone());
         }
-        if is_new_online {
+        if is_new_online && !already_counted_in_lobby {
             let online_players = self.online_count();
             self.emit_activity(ActivityEvent::PlayerJoinedServer {
                 uid,

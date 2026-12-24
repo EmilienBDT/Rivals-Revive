@@ -75,8 +75,16 @@ fn sample_listing(id: &str, name: &str, official: bool) -> PublicServerListing {
 fn sample_connected_snap() -> ConnectedServerSnapshot {
     ConnectedServerSnapshot {
         server_name: "Rivals Revive Official EU".to_owned(),
+        local_peer_slot: 1,
         online_players: 1,
         max_players: 0,
+        players: vec![rr_api_types::WireOnlinePlayer {
+            peer_slot: 1,
+            uid: Some(10),
+            display_name: "EBONIGHTfr".to_owned(),
+            in_game: true,
+            session_gid: Some(1001),
+        }],
         sessions: vec![WireSessionSummary {
             gid: 1001,
             name: "Public #1".to_owned(),

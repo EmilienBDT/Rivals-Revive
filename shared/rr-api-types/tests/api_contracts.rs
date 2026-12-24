@@ -410,6 +410,7 @@ fn control_response_roundtrip() -> TestResult {
             online_players: 1,
             max_players: DEFAULT_MAX_PLAYERS,
             active_sessions: 1,
+            players: vec![],
             sessions: vec![summary.clone()],
             avatar_accepted: true,
         },
@@ -426,6 +427,7 @@ fn control_response_roundtrip() -> TestResult {
             online_players: 1,
             max_players: 0,
             active_sessions: 1,
+            players: vec![],
             sessions: vec![summary],
         },
         ControlResponse::JoinPreferenceAck {

@@ -7,8 +7,8 @@ pub mod mux;
 
 pub use client::{BoundBridgeAddrs, BridgePorts, ClientBridgeConfig, ClientLoopbackBridge};
 pub use host::{
-    ControlRpcFuture, ControlRpcHandler, ControlRpcOutcome, HostConnectionDemux, HostDemuxConfig,
-    HostUpstreamTargets, PeerControlContext, PeerMeshRouter,
+    BlazePeerRegistry, ControlRpcFuture, ControlRpcHandler, ControlRpcOutcome, HostConnectionDemux,
+    HostDemuxConfig, HostUpstreamTargets, PeerControlContext, PeerMeshRouter,
 };
 pub use mux::{
     BROADCAST_SLOT, DGRAM_MAGIC, DGRAM_VERSION, GAMEPLAY_DGRAM_HEADER_LEN, GameplayDatagram,

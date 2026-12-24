@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rr_api_types::{
     ClientHandshakePayload, ControlRequest, ControlResponse, IrohEndpointInfo, PROTOCOL_VERSION,
-    ServerEntry, WireSessionPreference, WireSessionSummary, sanitize_player_name,
+    ServerEntry, WireOnlinePlayer, WireSessionPreference, WireSessionSummary, sanitize_player_name,
 };
 use rr_network::endpoint::IrohNode;
 use rr_network::{
@@ -82,6 +82,8 @@ pub enum ClientConnectionState {
         max_players: u16,
         /// Number of active `AllDrive` sessions.
         active_sessions: u16,
+        /// All currently connected players (lobby and in-game).
+        players: Vec<WireOnlinePlayer>,
         /// Public sessions visible in the in-app session browser.
         sessions: Vec<WireSessionSummary>,
         /// Whether the host accepted the uploaded avatar.
@@ -185,7 +187,7 @@ impl ConnectedHostSession {
         state_tx: Option<watch::Sender<ClientConnectionState>>,
     ) -> Result<Self, ClientError> {
         let tx = state_tx.unwrap_or_else(|| watch::channel(ClientConnectionState::default()).0);
-        let _ = tx.send(ClientConnectionState::Connecting {
+        let _ = tx.send_replace(ClientConnectionState::Connecting {
             server_name: server_name.trim().to_owned(),
         });
 
@@ -259,7 +261,7 @@ impl ConnectedHostSession {
         state_tx: Option<watch::Sender<ClientConnectionState>>,
     ) -> Result<Self, ClientError> {
         let tx = state_tx.unwrap_or_else(|| watch::channel(ClientConnectionState::default()).0);
-        let _ = tx.send(ClientConnectionState::Connecting {
+        let _ = tx.send_replace(ClientConnectionState::Connecting {
             server_name: server_name.clone(),
         });
 
@@ -313,6 +315,7 @@ impl ConnectedHostSession {
                 online_players,
                 max_players,
                 active_sessions,
+                players,
                 sessions,
                 avatar_accepted,
                 ..
@@ -337,7 +340,7 @@ impl ConnectedHostSession {
                 };
 
                 let route = classify_connection_route(&conn).kind;
-                let _ = tx.send(ClientConnectionState::Connected {
+                let _ = tx.send_replace(ClientConnectionState::Connected {
                     server_name: server_name.clone(),
                     endpoint: endpoint.clone(),
                     route,
@@ -345,6 +348,7 @@ impl ConnectedHostSession {
                     online_players,
                     max_players,
                     active_sessions,
+                    players,
                     sessions,
                     avatar_accepted,
                 });
@@ -404,6 +408,18 @@ impl ConnectedHostSession {
     ///
     /// Returns [`ClientError`] on stream/timeout failure or unexpected reply.
     pub async fn refresh_sessions(&self) -> Result<Vec<WireSessionSummary>, ClientError> {
+        let (_online, _max, _players, sessions) = self.refresh_lobby_snapshot().await?;
+        Ok(sessions)
+    }
+
+    /// Queries the host's full live lobby snapshot (counts, connected players, and public sessions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on stream/timeout failure or unexpected reply.
+    pub async fn refresh_lobby_snapshot(
+        &self,
+    ) -> Result<(u16, u16, Vec<WireOnlinePlayer>, Vec<WireSessionSummary>), ClientError> {
         let reply = send_control_rpc(
             &self.connection,
             &ControlRequest::ListSessions,
@@ -415,6 +431,7 @@ impl ConnectedHostSession {
                 online_players,
                 max_players,
                 active_sessions,
+                players,
                 sessions,
             } => {
                 let mut current = self.state_tx.borrow().clone();
@@ -422,6 +439,7 @@ impl ConnectedHostSession {
                     online_players: op,
                     max_players: mp,
                     active_sessions: acts,
+                    players: pl,
                     sessions: sess,
                     ..
                 } = &mut current
@@ -429,10 +447,11 @@ impl ConnectedHostSession {
                     *op = online_players;
                     *mp = max_players;
                     *acts = active_sessions;
+                    pl.clone_from(&players);
                     sess.clone_from(&sessions);
-                    let _ = self.state_tx.send(current);
+                    let _ = self.state_tx.send_replace(current);
                 }
-                Ok(sessions)
+                Ok((online_players, max_players, players, sessions))
             }
             ControlResponse::Error { message } => Err(ClientError::Handshake(message)),
             other => Err(ClientError::Handshake(format!(
@@ -518,7 +537,7 @@ impl ConnectedHostSession {
                 } = &mut current
                 {
                     *avatar_accepted = has_avatar;
-                    let _ = self.state_tx.send(current);
+                    let _ = self.state_tx.send_replace(current);
                 }
                 Ok(has_avatar)
             }
@@ -579,7 +598,9 @@ impl ConnectedHostSession {
             bridge.shutdown().await;
         }
         self.connection.close(0u32.into(), b"client-disconnect");
-        let _ = self.state_tx.send(ClientConnectionState::Disconnected);
+        let _ = self
+            .state_tx
+            .send_replace(ClientConnectionState::Disconnected);
     }
 }
 
@@ -665,5 +686,5 @@ fn publish_error_state(tx: &watch::Sender<ClientConnectionState>, err: &ClientEr
             user_fixable: other.is_user_fixable(),
         },
     };
-    let _ = tx.send(next);
+    let _ = tx.send_replace(next);
 }
