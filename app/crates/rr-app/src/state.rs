@@ -12,6 +12,8 @@ use rr_core::{
 use rr_system::{SystemTheme, UpdateCheckMode, UpdateCheckOutcome};
 
 use crate::host::{HostEffect, HostMessage, HostState};
+use crate::join::{JoinEffect, JoinMessage, JoinState};
+use crate::settings::{SettingsEffect, SettingsMessage, SettingsState};
 use crate::tray::{TrayCommand, TrayStatus};
 
 /// Top-level navigation tabs in the Rivals Revive desktop shell.
@@ -50,6 +52,10 @@ pub enum ShellEffect {
     UpdateTrayTooltip(TrayStatus),
     /// Execute a Host tab side effect.
     Host(HostEffect),
+    /// Execute a Join tab side effect.
+    Join(JoinEffect),
+    /// Execute a Settings tab side effect.
+    Settings(SettingsEffect),
 }
 
 /// Messages processed by the Elm `update` function.
@@ -79,6 +85,14 @@ pub enum Message {
     DismissUpdateBanner,
     /// Host tab action or async event.
     Host(HostMessage),
+    /// Join tab action or async event.
+    Join(JoinMessage),
+    /// Settings tab action or async event.
+    Settings(SettingsMessage),
+    /// Result of checking whether the FPS Cap input still holds focus.
+    FpsCapFocusChecked(bool),
+    /// Trigger a focus check after mouse click or Tab navigation while FPS Cap is dirty.
+    PointerOrTabBlurCheck,
     /// One-second UI tick driving uptime, cooldowns, transient notices, and polling.
     Tick1s,
     /// No-op placeholder message.
@@ -114,6 +128,10 @@ pub struct AppState {
     pub last_shell_error: Option<String>,
     /// Host tab state machine.
     pub host: HostState,
+    /// Join tab state machine.
+    pub join: JoinState,
+    /// Settings tab state machine.
+    pub settings: SettingsState,
 }
 
 impl AppState {
@@ -126,6 +144,8 @@ impl AppState {
         system_theme: SystemTheme,
     ) -> Self {
         let host = HostState::from_config(&config);
+        let join = JoinState::from_config(&config);
+        let settings = SettingsState::from_config(&config, &paths);
         Self {
             paths,
             config,
@@ -140,6 +160,8 @@ impl AppState {
             update_status_text: None,
             last_shell_error: None,
             host,
+            join,
+            settings,
         }
     }
 
@@ -165,7 +187,7 @@ impl AppState {
     /// Returns `true` when the 1-second timer subscription should run.
     #[must_use]
     pub const fn needs_second_tick(&self) -> bool {
-        self.host.needs_second_tick()
+        self.host.needs_second_tick() || self.join.needs_second_tick()
     }
 
     /// Returns the static application metadata tuple `(name, version, author, license)`.
@@ -236,11 +258,30 @@ impl AppState {
                 let effects = self.host.apply(host_msg, &worker_url);
                 self.process_host_effects(effects)
             }
-            Message::Tick1s => {
-                let effects = self.host.tick_1s();
-                self.process_host_effects(effects)
+            Message::Join(join_msg) => {
+                let worker_url = self.config.worker.base_url.clone();
+                let effects = self.join.apply(join_msg, &worker_url);
+                self.process_join_effects(effects)
             }
-            Message::NoOp => Vec::new(),
+            Message::Settings(settings_msg) => {
+                let effects = self.settings.apply(settings_msg);
+                self.process_settings_effects(effects)
+            }
+            Message::FpsCapFocusChecked(is_focused) => {
+                if !is_focused && self.join.fps_cap_dirty {
+                    let _ = self.join.apply(JoinMessage::CommitFpsCap, "");
+                }
+                Vec::new()
+            }
+            Message::Tick1s => {
+                let worker_url = self.config.worker.base_url.clone();
+                let host_effects = self.host.tick_1s();
+                let join_effects = self.join.tick_1s(&worker_url);
+                let mut out = self.process_host_effects(host_effects);
+                out.extend(self.process_join_effects(join_effects));
+                out
+            }
+            Message::PointerOrTabBlurCheck | Message::NoOp => Vec::new(),
         }
     }
 
@@ -268,8 +309,48 @@ impl AppState {
         out
     }
 
+    fn process_join_effects(&mut self, effects: Vec<JoinEffect>) -> Vec<ShellEffect> {
+        let mut out = Vec::new();
+        for effect in effects {
+            match effect {
+                JoinEffect::PersistLaunchArgs(args) => {
+                    self.config.launch.ea_advanced_args = args;
+                    self.persist_config();
+                }
+                JoinEffect::SetTrayStatus(status) => {
+                    self.tray_status = status;
+                    out.push(ShellEffect::UpdateTrayTooltip(status));
+                }
+                other => out.push(ShellEffect::Join(other)),
+            }
+        }
+        out
+    }
+
+    fn process_settings_effects(&mut self, effects: Vec<SettingsEffect>) -> Vec<ShellEffect> {
+        let mut out = Vec::new();
+        for effect in effects {
+            match effect {
+                SettingsEffect::PersistNickname(nickname) => {
+                    self.config.profile.nickname = nickname;
+                    self.persist_config();
+                }
+                SettingsEffect::PersistAutoCheck(enabled) => {
+                    self.config.updates.auto_check = enabled;
+                    self.persist_config();
+                }
+                other => out.push(ShellEffect::Settings(other)),
+            }
+        }
+        out
+    }
+
     fn handle_update_result(&mut self, result: Result<UpdateCheckOutcome, String>) {
         self.checking_updates = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        self.settings.last_checked_unix = Some(now);
         match result {
             Ok(UpdateCheckOutcome::UpdateAvailable {
                 release,

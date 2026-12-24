@@ -96,6 +96,15 @@ pub enum SessionJoinPreference {
     CreateNewPrivate,
 }
 
+/// Optional metadata supplied by the in-app session browser when creating a new session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionCreationOptions {
+    /// Optional custom display name for the newly created session.
+    pub session_name: Option<String>,
+    /// Optional password indicator for private sessions (plaintext is never written to attributes).
+    pub session_password: Option<String>,
+}
+
 /// Online player tracked by [`GameManagerEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GmPlayer {
@@ -364,8 +373,31 @@ impl GameManagerEngine {
     pub fn start_matchmaking_with_preference(
         &mut self,
         requester_uid: i64,
+        request: StartMatchmakingRequest,
+        preference: SessionJoinPreference,
+        now_secs: i64,
+    ) -> Result<(i64, i64, Vec<TargetedNotification>), ProtocolError> {
+        self.start_matchmaking_with_options(
+            requester_uid,
+            request,
+            preference,
+            &SessionCreationOptions::default(),
+            now_secs,
+        )
+    }
+
+    /// Executes find-or-create matchmaking (`startMatchmaking` `4/13`) honoring both
+    /// [`SessionJoinPreference`] and optional session name/password metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::TdfEncode`] if building notifications fails.
+    pub fn start_matchmaking_with_options(
+        &mut self,
+        requester_uid: i64,
         mut request: StartMatchmakingRequest,
         preference: SessionJoinPreference,
+        options: &SessionCreationOptions,
         now_secs: i64,
     ) -> Result<(i64, i64, Vec<TargetedNotification>), ProtocolError> {
         let msid = self.alloc_msid();
@@ -393,6 +425,7 @@ impl GameManagerEngine {
                     .game_params
                     .attributes
                     .insert("gameMembershipRequirements".to_owned(), "Public".to_owned());
+                apply_optional_session_name(&mut request.game_params.game_name, options);
                 None
             }
             SessionJoinPreference::CreateNewPrivate => {
@@ -402,6 +435,17 @@ impl GameManagerEngine {
                 );
                 if matches!(request.game_params.game_settings, 0 | 287) {
                     request.game_params.game_settings = 276;
+                }
+                apply_optional_session_name(&mut request.game_params.game_name, options);
+                if options
+                    .session_password
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    request
+                        .game_params
+                        .attributes
+                        .insert("sessionPasswordProtected".to_owned(), "1".to_owned());
                 }
                 None
             }
@@ -1351,6 +1395,21 @@ impl GameManagerEngine {
         let msid = self.next_msid;
         self.next_msid = self.next_msid.saturating_add(1);
         msid
+    }
+}
+
+fn apply_optional_session_name(target: &mut String, options: &SessionCreationOptions) {
+    let Some(raw) = options.session_name.as_deref() else {
+        return;
+    };
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(48)
+        .collect();
+    if !cleaned.is_empty() {
+        *target = cleaned;
     }
 }
 

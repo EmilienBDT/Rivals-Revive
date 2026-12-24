@@ -24,7 +24,7 @@ pub use constants::{
 };
 pub use engine::{
     GameManagerConfig, GameManagerEngine, GameManagerOutcome, GameSession, GmPlayer, SeatedPlayer,
-    SessionJoinPreference, TargetedNotification,
+    SessionCreationOptions, SessionJoinPreference, TargetedNotification,
 };
 pub use packets::{
     AdminChangeRequest, AdvanceGameStateRequest, GameParams, GameSetupReason, GameSetupSnapshot,

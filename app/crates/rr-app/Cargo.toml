@@ -14,11 +14,14 @@ name = "rr-app"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 iced.workspace = true
 image.workspace = true
 rr-api-types.workspace = true
+rr-client.workspace = true
 rr-core.workspace = true
 rr-network.workspace = true
+rr-protocol.workspace = true
 rr-server.workspace = true
 rr-system.workspace = true
 tokio.workspace = true
@@ -26,6 +29,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18.0", default-features = false }
 tray-icon = { version = "0.29.0", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]

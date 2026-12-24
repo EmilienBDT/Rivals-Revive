@@ -451,9 +451,27 @@ impl ConnectedHostSession {
         &self,
         preference: WireSessionPreference,
     ) -> Result<WireSessionPreference, ClientError> {
+        self.set_join_preference_with_options(preference, None, None)
+            .await
+    }
+
+    /// Submits a one-shot [`WireSessionPreference`] along with optional display name
+    /// and private-session password when creating a new session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the RPC fails or the host could not resolve a player ID.
+    pub async fn set_join_preference_with_options(
+        &self,
+        preference: WireSessionPreference,
+        session_name: Option<String>,
+        session_password: Option<String>,
+    ) -> Result<WireSessionPreference, ClientError> {
         let req = ControlRequest::SetJoinPreference {
             persona_id: self.persona_id,
             preference,
+            session_name,
+            session_password,
         };
         let reply = send_control_rpc(&self.connection, &req, self.rpc_timeout).await?;
         match reply {

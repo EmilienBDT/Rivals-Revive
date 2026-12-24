@@ -9,6 +9,7 @@ use std::time::Duration;
 use iced::Subscription;
 use iced::futures::SinkExt as _;
 use iced::stream;
+use rr_core::LoggingHandle;
 use rr_system::SingleInstanceGuard;
 use tokio::sync::mpsc;
 
@@ -33,6 +34,18 @@ static SHELL_CHANNELS: OnceLock<Mutex<ShellChannels>> = OnceLock::new();
 static TRAY_SENDER: OnceLock<mpsc::UnboundedSender<TrayCommand>> = OnceLock::new();
 static WAKE_SENDER: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static LOGGING_HANDLE: OnceLock<LoggingHandle> = OnceLock::new();
+
+/// Installs the process-wide [`LoggingHandle`] used for redacted bug reports.
+pub fn install_logging_handle(handle: LoggingHandle) {
+    let _ = LOGGING_HANDLE.set(handle);
+}
+
+/// Returns a cloned handle to the installed [`LoggingHandle`], if initialized.
+#[must_use]
+pub fn logging_handle() -> Option<LoggingHandle> {
+    LOGGING_HANDLE.get().cloned()
+}
 
 fn ensure_channels() -> (
     mpsc::UnboundedSender<TrayCommand>,

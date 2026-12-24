@@ -30,6 +30,7 @@ rr-system = { path = "crates/rr-system" }
 argon2 = "0.6.0"
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
+chrono = "0.4.46"
 fluent-bundle = "0.16.0"
 getrandom = "0.4.4"
 hmac = "0.13.0"

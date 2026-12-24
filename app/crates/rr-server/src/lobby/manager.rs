@@ -18,8 +18,8 @@ use rr_protocol::fire2::Fire2Frame;
 use rr_protocol::gamemanager::{
     CMD_START_MATCHMAKING, COMP_GAME_MANAGER, GameManagerConfig, GameManagerEngine, GameState,
     PlayerRemovedReason, SESSION_MAX_PLAYERS as PROTOCOL_SESSION_MAX_PLAYERS,
-    SessionJoinPreference, TargetedNotification, build_start_matchmaking_reply,
-    parse_start_matchmaking_request,
+    SessionCreationOptions, SessionJoinPreference, TargetedNotification,
+    build_start_matchmaking_reply, parse_start_matchmaking_request,
 };
 use rr_protocol::nfs::{
     AutologContext, COMP_ASSOCIATION_LISTS, COMP_GAME_REPORTING, COMP_NFS, COMP_STATS,
@@ -273,6 +273,7 @@ pub struct LobbyManager {
     known_profiles: BTreeMap<i64, KnownPlayerProfile>,
     online_players: BTreeMap<i64, OnlinePlayerRecord>,
     pending_preferences: BTreeMap<i64, SessionJoinPreference>,
+    pending_creation_options: BTreeMap<i64, SessionCreationOptions>,
     pending_handshakes_by_persona: BTreeMap<i64, StoredHandshakeMeta>,
     peer_slot_identities: BTreeMap<u16, Option<i64>>,
     ban_list: BanList,
@@ -366,6 +367,7 @@ impl LobbyManager {
             known_profiles,
             online_players: BTreeMap::new(),
             pending_preferences: BTreeMap::new(),
+            pending_creation_options: BTreeMap::new(),
             pending_handshakes_by_persona: BTreeMap::new(),
             peer_slot_identities: BTreeMap::new(),
             ban_list,
@@ -546,10 +548,35 @@ impl LobbyManager {
         persona_id: Option<i64>,
         preference: SessionJoinPreference,
     ) -> bool {
+        self.set_join_preference_with_options_for_peer(
+            peer_slot,
+            persona_id,
+            preference,
+            SessionCreationOptions::default(),
+        )
+    }
+
+    /// Sets the one-shot [`SessionJoinPreference`] and optional session creation metadata
+    /// for the identity resolved from `persona_id` (falling back to `peer_slot`).
+    pub fn set_join_preference_with_options_for_peer(
+        &mut self,
+        peer_slot: u16,
+        persona_id: Option<i64>,
+        preference: SessionJoinPreference,
+        options: SessionCreationOptions,
+    ) -> bool {
         let target =
             persona_id.or_else(|| self.peer_slot_identities.get(&peer_slot).copied().flatten());
         if let Some(uid) = target {
             self.set_join_preference(uid, preference);
+            if matches!(
+                preference,
+                SessionJoinPreference::CreateNewPublic | SessionJoinPreference::CreateNewPrivate
+            ) {
+                self.pending_creation_options.insert(uid, options);
+            } else {
+                self.pending_creation_options.remove(&uid);
+            }
             true
         } else {
             false
@@ -1221,9 +1248,18 @@ impl LobbyManager {
                         .and_then(|pid| self.pending_preferences.remove(&pid))
                 })
                 .unwrap_or_default();
+            let options = self
+                .pending_creation_options
+                .remove(&caller_uid)
+                .or_else(|| {
+                    session
+                        .persona_id
+                        .and_then(|pid| self.pending_creation_options.remove(&pid))
+                })
+                .unwrap_or_default();
             let (msid, _gid, notes) = self
                 .game_manager
-                .start_matchmaking_with_preference(caller_uid, req, pref, now_secs)
+                .start_matchmaking_with_options(caller_uid, req, pref, &options, now_secs)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
             let reply = build_start_matchmaking_reply(frame.seq, msid)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;

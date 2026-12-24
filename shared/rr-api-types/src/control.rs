@@ -163,6 +163,12 @@ pub enum ControlRequest {
         persona_id: Option<i64>,
         /// Desired routing behavior on the next `startMatchmaking` call.
         preference: WireSessionPreference,
+        /// Optional custom display name when creating a new public or private session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_name: Option<String>,
+        /// Optional password when creating a new private session (never logged in plaintext).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_password: Option<String>,
     },
     /// Replaces or removes the player's avatar on the host (`avatar_base64: None` deletes it).
     UpdateAvatar {

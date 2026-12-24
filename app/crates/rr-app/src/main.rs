@@ -25,7 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let paths = AppPaths::resolve()?;
     paths.ensure_dirs()?;
-    let _logging = init_logging(&paths, LoggingConfig::default())?;
+    let logging = init_logging(&paths, LoggingConfig::default())?;
+    rr_app::events::install_logging_handle(logging);
 
     rr_app::events::start_wakeup_listener(guard);
     rr_app::run_desktop_app()?;

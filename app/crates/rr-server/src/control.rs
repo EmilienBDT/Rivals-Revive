@@ -12,7 +12,7 @@ use rr_api_types::{
     WireSessionSummary,
 };
 use rr_network::{ControlRpcHandler, ControlRpcOutcome, PeerControlContext, RouteKind};
-use rr_protocol::gamemanager::SessionJoinPreference;
+use rr_protocol::gamemanager::{SessionCreationOptions, SessionJoinPreference};
 use tokio::sync::Mutex;
 
 use crate::lobby::{
@@ -65,7 +65,19 @@ async fn dispatch_request(
         ControlRequest::SetJoinPreference {
             persona_id,
             preference,
-        } => handle_set_preference(lobby, ctx.peer_slot, persona_id, preference).await,
+            session_name,
+            session_password,
+        } => {
+            handle_set_preference(
+                lobby,
+                ctx.peer_slot,
+                persona_id,
+                preference,
+                session_name,
+                session_password,
+            )
+            .await
+        }
         ControlRequest::UpdateAvatar {
             persona_id,
             avatar_base64,
@@ -178,12 +190,22 @@ async fn handle_set_preference(
     peer_slot: u16,
     persona_id: Option<i64>,
     preference: WireSessionPreference,
+    session_name: Option<String>,
+    session_password: Option<String>,
 ) -> ControlRpcOutcome {
-    let ok = lobby.lock().await.set_join_preference_for_peer(
-        peer_slot,
-        persona_id,
-        wire_pref_to_protocol(preference),
-    );
+    let options = SessionCreationOptions {
+        session_name,
+        session_password,
+    };
+    let ok = lobby
+        .lock()
+        .await
+        .set_join_preference_with_options_for_peer(
+            peer_slot,
+            persona_id,
+            wire_pref_to_protocol(preference),
+            options,
+        );
     encode_reply(&ControlResponse::JoinPreferenceAck { ok, preference })
 }
 

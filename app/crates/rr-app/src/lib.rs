@@ -5,21 +5,29 @@
 pub mod events;
 pub mod host;
 pub mod icons;
+pub mod join;
+pub mod settings;
 pub mod state;
 pub mod tray;
 pub mod view;
 pub mod view_host;
+pub mod view_join;
+pub mod view_settings;
 
 use std::time::Duration;
 
 use iced::{Size, Subscription, Task, window};
-use rr_core::{APP_VERSION, AppConfig, AppPaths, I18n};
+use rr_client::ClientIdentity;
+use rr_core::{APP_VERSION, AppConfig, AppPaths, I18n, LocalAvatarManager};
 use rr_system::{
-    SemVer, SystemTheme, UpdateCheckMode, UpdaterClient, UpdaterConfig, detect_system_theme,
+    InstallationDiscovery, SemVer, SystemTheme, UpdateCheckMode, UpdaterClient, UpdaterConfig,
+    detect_system_theme, resolve_ea_identity, scan_installed_dlcs,
 };
 
 use crate::events::ShellEvent;
 use crate::host::{HostEffect, HostMessage, global_host_runtime};
+use crate::join::{JoinEffect, JoinMessage, global_join_runtime};
+use crate::settings::{SettingsEffect, SettingsMessage};
 use crate::state::{AppState, Message, ShellEffect};
 use crate::tray::{SystemTray, TrayStatus};
 
@@ -76,16 +84,44 @@ fn boot() -> (AppState, Task<Message>) {
     }
 
     let auto_check_enabled = config.updates.auto_check;
-    let state = AppState::from_parts(paths.clone(), config.clone(), i18n, system_theme);
-    let initial_task = if auto_check_enabled {
-        spawn_update_check(paths, config, UpdateCheckMode::Automatic)
-    } else {
-        Task::none()
-    };
-    (state, initial_task)
+    let worker_url = config.worker.base_url.clone();
+    let mut state = AppState::from_parts(paths.clone(), config.clone(), i18n, system_theme);
+
+    let discovery = InstallationDiscovery::discover();
+    let career_override = config
+        .launch
+        .career_save_override
+        .and_then(|v| i64::try_from(v).ok());
+    let ea_id = resolve_ea_identity(
+        &discovery.ea_desktop_data_dir,
+        &discovery.ea_logs_dir,
+        &discovery.saves_dir,
+        career_override,
+    );
+    state.settings.apply_ea_identity(
+        ea_id.ea_default_nickname,
+        ea_id.ea_account_id,
+        ea_id.career_save_id,
+    );
+
+    let mut initial_tasks = vec![Task::perform(
+        async move { global_join_runtime().fetch_public_directory(worker_url).await },
+        |res| Message::Join(JoinMessage::PublicDirectoryLoaded(res)),
+    )];
+    if auto_check_enabled {
+        initial_tasks.push(spawn_update_check(paths, config, UpdateCheckMode::Automatic));
+    }
+    (state, Task::batch(initial_tasks))
 }
 
 fn update(state: &mut AppState, message: Message) -> Task<Message> {
+    if matches!(message, Message::PointerOrTabBlurCheck) {
+        return iced::widget::operation::is_focused(iced::widget::Id::new(
+            view_join::FPS_CAP_INPUT_ID,
+        ))
+        .map(Message::FpsCapFocusChecked);
+    }
+
     let effects = state.apply_message(message);
     let mut tasks = Vec::new();
 
@@ -109,9 +145,13 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 events::signal_shutdown();
                 tray::clear_local_tray();
                 tasks.push(
-                    Task::perform(async { global_host_runtime().stop().await }, |()| {
-                        Message::NoOp
-                    })
+                    Task::perform(
+                        async {
+                            global_join_runtime().disconnect().await;
+                            global_host_runtime().stop().await;
+                        },
+                        |()| Message::NoOp,
+                    )
                     .chain(iced::exit()),
                 );
             }
@@ -128,10 +168,197 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
             ShellEffect::Host(effect) => {
                 tasks.push(run_host_effect(state, effect));
             }
+            ShellEffect::Join(effect) => {
+                tasks.push(run_join_effect(state, effect));
+            }
+            ShellEffect::Settings(effect) => {
+                tasks.push(run_settings_effect(state, effect));
+            }
         }
     }
 
     Task::batch(tasks)
+}
+
+fn build_client_identity(state: &AppState) -> ClientIdentity {
+    let discovery = InstallationDiscovery::discover();
+    let installed_dlcs = discovery
+        .game_dir
+        .map(|dir| scan_installed_dlcs(&dir, &discovery.steam_library_dirs))
+        .map(|report| {
+            report
+                .inventory
+                .owned()
+                .iter()
+                .map(|id| rr_protocol::dlc::descriptor(*id).tag.to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    ClientIdentity {
+        ea_account_id: state.settings.ea_account_id.clone(),
+        persona_id: state.settings.persona_id,
+        display_name: state.settings.effective_display_name(),
+        avatar_bytes: state.settings.avatar_game_jpeg.clone(),
+        installed_dlcs,
+    }
+}
+
+fn run_join_effect(state: &AppState, effect: JoinEffect) -> Task<Message> {
+    match effect {
+        JoinEffect::FetchPublicDirectory { worker_base_url } => Task::perform(
+            async move { global_join_runtime().fetch_public_directory(worker_base_url).await },
+            |res| Message::Join(JoinMessage::PublicDirectoryLoaded(res)),
+        ),
+        JoinEffect::ConnectPublic { entry } => {
+            let identity = build_client_identity(state);
+            let paths = state.paths.clone();
+            Task::perform(
+                async move { global_join_runtime().connect_public(entry, identity, paths).await },
+                |res| Message::Join(JoinMessage::ConnectionFinished(res)),
+            )
+        }
+        JoinEffect::ConnectPrivate {
+            worker_base_url,
+            server_name,
+            password,
+        } => {
+            let identity = build_client_identity(state);
+            let paths = state.paths.clone();
+            Task::perform(
+                async move {
+                    global_join_runtime()
+                        .connect_private(worker_base_url, server_name, password, identity, paths)
+                        .await
+                },
+                |res| Message::Join(JoinMessage::ConnectionFinished(res)),
+            )
+        }
+        JoinEffect::Disconnect => Task::perform(
+            async { global_join_runtime().disconnect().await },
+            |()| Message::Join(JoinMessage::Disconnected),
+        ),
+        JoinEffect::RefreshSessions => Task::perform(
+            async { global_join_runtime().refresh_sessions().await },
+            |res| Message::Join(JoinMessage::SessionsRefreshed(res)),
+        ),
+        JoinEffect::ApplySessionPreference {
+            preference,
+            session_name,
+            session_password,
+        } => Task::perform(
+            async move {
+                global_join_runtime()
+                    .apply_session_preference(preference, session_name, session_password)
+                    .await
+            },
+            |res| Message::Join(JoinMessage::PreferenceApplied(res)),
+        ),
+        JoinEffect::LaunchGame(options) => Task::perform(
+            async move { global_join_runtime().launch_game(options).await },
+            |res| Message::Join(JoinMessage::LaunchFinished(res)),
+        ),
+        JoinEffect::CopyToClipboard(text) => iced::clipboard::write(text),
+        JoinEffect::PersistLaunchArgs(_) | JoinEffect::SetTrayStatus(_) => Task::none(),
+    }
+}
+
+fn run_settings_effect(state: &AppState, effect: SettingsEffect) -> Task<Message> {
+    match effect {
+        SettingsEffect::OpenAvatarFilePicker => Task::perform(
+            async {
+                tokio::task::spawn_blocking(pick_avatar_file_blocking)
+                    .await
+                    .unwrap_or_else(|err| Err(format!("file picker failed: {err}")))
+            },
+            |res| Message::Settings(SettingsMessage::AvatarPicked(res)),
+        ),
+        SettingsEffect::ProcessAvatarFile(path) => {
+            let paths = state.paths.clone();
+            let mut config = state.config.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let manager = LocalAvatarManager::new(paths);
+                        let _info = manager
+                            .set_from_file(&path, &mut config)
+                            .map_err(|err| err.to_string())?;
+                        let ui = manager
+                            .load_ui_png()
+                            .map_err(|err| err.to_string())?
+                            .ok_or_else(|| "missing processed UI avatar".to_owned())?;
+                        let game = manager
+                            .load_game_jpeg()
+                            .map_err(|err| err.to_string())?
+                            .ok_or_else(|| "missing processed game avatar".to_owned())?;
+                        Ok(Some((ui, game)))
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("avatar processing failed: {err}")))
+                },
+                |res| Message::Settings(SettingsMessage::AvatarProcessed(res)),
+            )
+        }
+        SettingsEffect::RemoveLocalAvatar => {
+            let paths = state.paths.clone();
+            let mut config = state.config.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let manager = LocalAvatarManager::new(paths);
+                        let _ = manager.remove(&mut config).map_err(|err| err.to_string())?;
+                        Ok(None)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("avatar removal failed: {err}")))
+                },
+                |res| Message::Settings(SettingsMessage::AvatarProcessed(res)),
+            )
+        }
+        SettingsEffect::SyncAvatarToHost(avatar_jpeg) => Task::perform(
+            async move {
+                let _ = global_join_runtime().update_avatar(avatar_jpeg).await;
+            },
+            |()| Message::NoOp,
+        ),
+        SettingsEffect::GenerateBugReport => {
+            let context = format!(
+                "tab={:?}, connected={}, hosting={}",
+                state.active_tab,
+                state.join.is_connected(),
+                state.host.is_running()
+            );
+            Task::perform(
+                async move {
+                    let Some(handle) = events::logging_handle() else {
+                        return Err("Logging handle is not available.".to_owned());
+                    };
+                    Ok(handle.generate_bug_report(&context, 200))
+                },
+                |res| Message::Settings(SettingsMessage::BugReportGenerated(res)),
+            )
+        }
+        SettingsEffect::CopyToClipboard(text) => iced::clipboard::write(text),
+        SettingsEffect::OpenLogsFolder => {
+            open_folder_best_effort(&state.paths.logs_dir());
+            Task::none()
+        }
+        SettingsEffect::PersistNickname(_) | SettingsEffect::PersistAutoCheck(_) => Task::none(),
+    }
+}
+
+fn pick_avatar_file_blocking() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+            .ok_or_else(String::new)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("File picker is only supported on Windows.".to_owned())
+    }
 }
 
 fn run_host_effect(state: &AppState, effect: HostEffect) -> Task<Message> {
@@ -261,10 +488,21 @@ fn subscription(state: &AppState) -> Subscription<Message> {
         ShellEvent::ExternalWakeup => Message::ExternalWakeup,
     });
 
+    let mut subs = vec![opened, close_reqs, theme_changes, shell_events];
     if state.needs_second_tick() {
-        let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick1s);
-        Subscription::batch([opened, close_reqs, theme_changes, shell_events, tick])
-    } else {
-        Subscription::batch([opened, close_reqs, theme_changes, shell_events])
+        subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick1s));
     }
+    if state.join.fps_cap_dirty {
+        subs.push(iced::event::listen_with(|event, _status, _window| match event {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => {
+                Some(Message::PointerOrTabBlurCheck)
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                ..
+            }) => Some(Message::PointerOrTabBlurCheck),
+            _ => None,
+        }));
+    }
+    Subscription::batch(subs)
 }

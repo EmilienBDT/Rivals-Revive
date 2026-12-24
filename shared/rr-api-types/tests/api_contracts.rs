@@ -356,10 +356,14 @@ fn control_rpc_roundtrip_validation_and_debug_redaction() -> TestResult {
         ControlRequest::SetJoinPreference {
             persona_id: Some(42_001),
             preference: WireSessionPreference::JoinSession { gid: 1001 },
+            session_name: None,
+            session_password: None,
         },
         ControlRequest::SetJoinPreference {
             persona_id: None,
             preference: WireSessionPreference::CreateNewPrivate,
+            session_name: Some("Midnight Crew".to_string()),
+            session_password: Some("opt-secret".to_string()),
         },
         ControlRequest::UpdateAvatar {
             persona_id: Some(42_001),
