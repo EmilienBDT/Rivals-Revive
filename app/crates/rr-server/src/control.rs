@@ -66,6 +66,10 @@ async fn dispatch_request(
             persona_id,
             preference,
         } => handle_set_preference(lobby, ctx.peer_slot, persona_id, preference).await,
+        ControlRequest::UpdateAvatar {
+            persona_id,
+            avatar_base64,
+        } => handle_update_avatar(lobby, ctx.peer_slot, persona_id, avatar_base64).await,
     }
 }
 
@@ -97,6 +101,7 @@ async fn handle_handshake(
         persona_id: payload.persona_id,
         display_name: payload.display_name,
         avatar_bytes,
+        remove_avatar: payload.remove_avatar,
         installed_dlcs: payload.installed_dlcs,
         iroh_endpoint_id: ctx.remote_endpoint_id,
         route_mode: route_kind_to_peer_mode(ctx.route_kind),
@@ -180,6 +185,35 @@ async fn handle_set_preference(
         wire_pref_to_protocol(preference),
     );
     encode_reply(&ControlResponse::JoinPreferenceAck { ok, preference })
+}
+
+async fn handle_update_avatar(
+    lobby: &Arc<Mutex<LobbyManager>>,
+    peer_slot: u16,
+    persona_id: Option<i64>,
+    avatar_base64: Option<String>,
+) -> ControlRpcOutcome {
+    let decoded = match avatar_base64 {
+        Some(raw) => match decode_optional_avatar(Some(&raw)) {
+            Some(bytes) => Some(bytes),
+            None => {
+                return encode_reply(&ControlResponse::Error {
+                    message: "invalid or oversized avatar base64 payload".to_owned(),
+                });
+            }
+        },
+        None => None,
+    };
+    let result = lobby
+        .lock()
+        .await
+        .update_avatar_for_peer(peer_slot, persona_id, decoded);
+    match result {
+        Ok((ok, has_avatar)) => encode_reply(&ControlResponse::AvatarUpdated { ok, has_avatar }),
+        Err(err) => encode_reply(&ControlResponse::Error {
+            message: err.to_string(),
+        }),
+    }
 }
 
 /// Converts a server [`SessionSummary`] into its serializable [`WireSessionSummary`].

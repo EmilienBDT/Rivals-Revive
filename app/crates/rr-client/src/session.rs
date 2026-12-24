@@ -471,6 +471,59 @@ impl ConnectedHostSession {
         }
     }
 
+    /// Replaces or clears the connected player's avatar on the host over `ControlRpc`.
+    /// Passing `None` deletes the avatar from the host's `ByteVault` and disk cache.
+    ///
+    /// Returns `true` when an avatar is now stored on the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the RPC fails, the host rejects the payload, or no
+    /// player identity could be resolved.
+    pub async fn update_avatar(&self, avatar_jpeg: Option<&[u8]>) -> Result<bool, ClientError> {
+        let avatar_base64 = avatar_jpeg
+            .filter(|b| !b.is_empty())
+            .map(|bytes| BASE64_STANDARD.encode(bytes));
+        let req = ControlRequest::UpdateAvatar {
+            persona_id: self.persona_id,
+            avatar_base64,
+        };
+        let reply = send_control_rpc(&self.connection, &req, self.rpc_timeout).await?;
+        match reply {
+            ControlResponse::AvatarUpdated {
+                ok: true,
+                has_avatar,
+            } => {
+                let mut current = self.state_tx.borrow().clone();
+                if let ClientConnectionState::Connected {
+                    avatar_accepted, ..
+                } = &mut current
+                {
+                    *avatar_accepted = has_avatar;
+                    let _ = self.state_tx.send(current);
+                }
+                Ok(has_avatar)
+            }
+            ControlResponse::AvatarUpdated { ok: false, .. } => Err(ClientError::Handshake(
+                "host could not associate avatar update with a player identity".to_owned(),
+            )),
+            ControlResponse::Error { message } => Err(ClientError::Handshake(message)),
+            other => Err(ClientError::Handshake(format!(
+                "unexpected UpdateAvatar reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Deletes the connected player's avatar from the host over `ControlRpc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the RPC fails or the host rejects the request.
+    pub async fn remove_avatar(&self) -> Result<(), ClientError> {
+        let _ = self.update_avatar(None).await?;
+        Ok(())
+    }
+
     /// Returns the display name of the connected server.
     #[must_use]
     pub fn server_name(&self) -> &str {
@@ -521,12 +574,14 @@ fn build_handshake_payload(
         .as_deref()
         .filter(|b| !b.is_empty())
         .map(|bytes| BASE64_STANDARD.encode(bytes));
+    let remove_avatar = avatar_base64.is_none();
     let payload = ClientHandshakePayload {
         protocol_version: PROTOCOL_VERSION,
         ea_account_id: identity.ea_account_id.clone(),
         persona_id: identity.persona_id,
         display_name,
         avatar_base64,
+        remove_avatar,
         installed_dlcs: identity.installed_dlcs.clone(),
     };
     payload.validate()?;

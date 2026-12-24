@@ -3,12 +3,20 @@
 
 #![deny(unsafe_code)]
 
+pub mod avatar;
 pub mod config;
 pub mod error;
 pub mod i18n;
 pub mod logging;
 pub mod paths;
 pub mod security;
+
+pub use avatar::{
+    GAME_AVATAR_DIM, JPEG_MAGIC, LocalAvatarManager, MAX_AVATAR_INPUT_DIM,
+    MAX_AVATAR_INPUT_PIXELS, MAX_AVATAR_RAW_BYTES, MAX_GAME_AVATAR_JPEG_BYTES, PNG_MAGIC,
+    PROFILE_AVATAR_GAME_FILE, PROFILE_AVATAR_UI_FILE, ProcessedAvatar, StoredAvatarInfo,
+    UI_AVATAR_DIM, process_avatar_bytes, process_avatar_file,
+};
 
 pub use config::{
     AppConfig, AppearanceConfig, CONFIG_SCHEMA_VERSION, CloseBehavior, ConfigLoadReport,

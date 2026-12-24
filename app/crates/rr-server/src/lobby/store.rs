@@ -143,6 +143,19 @@ impl LobbyProfileStore {
         Ok(sha256_hex(jpeg_bytes))
     }
 
+    /// Removes `lobby/avatars/<uid>.jpg` if present, returning `true` if a file was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Io`] on unexpected filesystem errors other than `NotFound`.
+    pub fn delete_avatar(&self, uid: i64) -> Result<bool, ServerError> {
+        match fs::remove_file(self.avatar_path(uid)) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ServerError::Io(err)),
+        }
+    }
+
     /// Restores every valid `<uid>.jpg` avatar from disk into `bytevault` and returns
     /// the map of `uid -> sha256_hex`.
     pub fn load_avatars_into(&self, bytevault: &mut ByteVaultServerState) -> BTreeMap<i64, String> {

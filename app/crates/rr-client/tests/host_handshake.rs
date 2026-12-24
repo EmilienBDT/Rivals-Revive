@@ -487,3 +487,119 @@ async fn connect_private_maps_invalid_password_to_state_channel() -> TestResult 
     client_node.close().await;
     Ok(())
 }
+
+async fn assert_host_avatar_cleared(
+    server: &GameServerHandle,
+    uid: i64,
+    disk_avatar_path: &std::path::Path,
+) -> TestResult {
+    let lobby_arc = server.lobby();
+    let lobby = lobby_arc.lock().await;
+    assert_eq!(lobby.bytevault().picture(uid), None);
+    assert!(!disk_avatar_path.exists());
+    let profile = lobby
+        .known_profiles()
+        .get(&uid)
+        .ok_or("missing known profile after avatar removal")?;
+    assert_eq!(profile.avatar_sha256, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn avatar_lifecycle_add_replace_and_remove_propagates_to_host() -> TestResult {
+    let tmp = TempDir::new("avatar-lifecycle")?;
+    let server = GameServerHandle::start(GameServerConfig::local_test(tmp.0.clone())).await?;
+    let client_node = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+    let (state_tx, state_rx) = watch::channel(ClientConnectionState::default());
+
+    let mut avatar_one = minimal_jpeg();
+    avatar_one.extend_from_slice(&[0x00, 0x01]);
+    let mut avatar_two = minimal_jpeg();
+    avatar_two.extend_from_slice(&[0x02, 0x03, 0x04]);
+    let uid = 88_001_i64;
+    let disk_avatar_path = tmp
+        .0
+        .join("data")
+        .join("lobby")
+        .join("avatars")
+        .join(format!("{uid}.jpg"));
+    let connect_cfg = HostConnectConfig {
+        start_loopback_bridge: false,
+        ..HostConnectConfig::default()
+    };
+
+    let identity = ClientIdentity {
+        ea_account_id: Some("EA_AVATAR_TEST".to_owned()),
+        persona_id: Some(uid),
+        display_name: "AvatarTester".to_owned(),
+        avatar_bytes: Some(avatar_one.clone()),
+        installed_dlcs: vec![],
+    };
+
+    let session = ConnectedHostSession::connect_to_addr(
+        &client_node,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &identity,
+        connect_cfg,
+        Some(state_tx),
+    )
+    .await?;
+
+    // 1. Initial avatar uploaded during handshake, then replaced live over ControlRpc.
+    assert!(matches!(
+        *state_rx.borrow(),
+        ClientConnectionState::Connected {
+            avatar_accepted: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        server.lobby().lock().await.bytevault().picture(uid),
+        Some(avatar_one.as_slice())
+    );
+    assert!(disk_avatar_path.exists());
+    assert!(session.update_avatar(Some(&avatar_two)).await?);
+    assert_eq!(
+        server.lobby().lock().await.bytevault().picture(uid),
+        Some(avatar_two.as_slice())
+    );
+
+    // 2. Remove avatar live over ControlRpc.
+    session.remove_avatar().await?;
+    assert!(matches!(
+        *state_rx.borrow(),
+        ClientConnectionState::Connected {
+            avatar_accepted: false,
+            ..
+        }
+    ));
+    assert_host_avatar_cleared(&server, uid, &disk_avatar_path).await?;
+
+    // 3. Re-upload, disconnect, then reconnect with avatar_bytes: None -> host clears stale avatar.
+    assert!(session.update_avatar(Some(&avatar_one)).await?);
+    assert!(disk_avatar_path.exists());
+    session.disconnect().await;
+
+    let cleared_identity = ClientIdentity {
+        avatar_bytes: None,
+        ..identity
+    };
+    let session2 = ConnectedHostSession::connect_to_addr(
+        &client_node,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &cleared_identity,
+        connect_cfg,
+        None,
+    )
+    .await?;
+    assert_host_avatar_cleared(&server, uid, &disk_avatar_path).await?;
+
+    session2.disconnect().await;
+    client_node.close().await;
+    server.shutdown().await;
+    Ok(())
+}

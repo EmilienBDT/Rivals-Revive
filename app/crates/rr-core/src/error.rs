@@ -38,4 +38,7 @@ pub enum CoreError {
     /// Internationalization catalog parsing or locale selection failed.
     #[error("internationalization error: {0}")]
     I18n(String),
+    /// Avatar image validation, decoding, or encoding failed.
+    #[error("avatar error: {0}")]
+    Avatar(String),
 }

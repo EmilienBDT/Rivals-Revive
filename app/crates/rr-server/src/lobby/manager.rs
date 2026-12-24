@@ -199,6 +199,8 @@ pub struct PreBlazeHandshakeInput {
     pub display_name: String,
     /// Optional raw JPEG avatar bytes to validate and persist in `ByteVault`.
     pub avatar_bytes: Option<Vec<u8>>,
+    /// When `true` and `avatar_bytes` is `None`, clears any stored avatar for this player.
+    pub remove_avatar: bool,
     /// Official DLC identifiers installed on the client.
     pub installed_dlcs: Vec<String>,
     /// Hex-encoded `iroh` `EndpointId` of the connecting peer.
@@ -464,6 +466,8 @@ impl LobbyManager {
                         tracing::warn!(uid, error = %err, "rejected invalid handshake avatar");
                     }
                 }
+            } else if input.remove_avatar {
+                let _ = self.remove_player_avatar(uid);
             }
             self.record_handshake_profile(
                 uid,
@@ -1064,6 +1068,59 @@ impl LobbyManager {
         }
         self.persist_profiles_best_effort();
         Ok(digest)
+    }
+
+    /// Removes a player's avatar from `ByteVault`, deletes any stored JPEG file, clears
+    /// cached avatar metadata, and persists `known_players.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Io`] if deleting the stored avatar file fails unexpectedly.
+    pub fn remove_player_avatar(&mut self, uid: i64) -> Result<bool, ServerError> {
+        let mut removed = self.bytevault.picture(uid).is_some();
+        self.bytevault.remove_picture(uid);
+        if let Some(store) = &self.profile_store {
+            removed |= store.delete_avatar(uid)?;
+        }
+        if let Some(online) = self.online_players.get_mut(&uid) {
+            removed |= online.info.has_avatar || online.info.avatar_sha256.is_some();
+            online.info.has_avatar = false;
+            online.info.avatar_sha256 = None;
+        }
+        if let Some(profile) = self.known_profiles.get_mut(&uid) {
+            removed |= profile.avatar_sha256.is_some();
+            profile.avatar_sha256 = None;
+        }
+        if removed {
+            self.persist_profiles_best_effort();
+        }
+        Ok(removed)
+    }
+
+    /// Replaces or deletes the avatar for the peer identified by `persona_id` (falling
+    /// back to `peer_slot_identities`). Returns `(ok, has_avatar)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when avatar validation or disk persistence fails.
+    pub fn update_avatar_for_peer(
+        &mut self,
+        peer_slot: u16,
+        persona_id: Option<i64>,
+        avatar_bytes: Option<Vec<u8>>,
+    ) -> Result<(bool, bool), ServerError> {
+        let target =
+            persona_id.or_else(|| self.peer_slot_identities.get(&peer_slot).copied().flatten());
+        let Some(uid) = target else {
+            return Ok((false, false));
+        };
+        if let Some(bytes) = avatar_bytes {
+            let _ = self.store_player_avatar(uid, bytes)?;
+            Ok((true, true))
+        } else {
+            let _ = self.remove_player_avatar(uid)?;
+            Ok((true, false))
+        }
     }
 
     /// Returns a cloned `ByteVault` snapshot so HTTP-over-TLS I/O never blocks the lobby mutex.
