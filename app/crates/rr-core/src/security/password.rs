@@ -43,6 +43,17 @@ impl Argon2Params {
         }
     }
 
+    /// OWASP interactive minimum parameters for short-lived in-memory session passwords.
+    #[must_use]
+    pub const fn session_default() -> Self {
+        Self {
+            m_cost_kib: 19_456,
+            t_cost: 2,
+            p_cost: 1,
+            output_len: 32,
+        }
+    }
+
     /// Lightweight parameters intended strictly for fast unit/integration tests.
     #[must_use]
     pub const fn fast_for_tests() -> Self {
@@ -70,6 +81,23 @@ impl Argon2Params {
         )
         .map_err(|_| CoreError::Crypto("invalid argon2id parameters"))
     }
+}
+
+const SESSION_PASSWORD_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const SESSION_PASSWORD_LEN: usize = 8;
+
+/// Generates a random 8-character unambiguous uppercase session password from the OS CSPRNG.
+///
+/// # Errors
+/// Returns [`CoreError::Crypto`] if OS randomness generation fails.
+pub fn generate_session_password() -> Result<String, CoreError> {
+    let mut raw = [0u8; SESSION_PASSWORD_LEN];
+    getrandom::fill(&mut raw).map_err(|_| CoreError::Crypto("CSPRNG password generation failed"))?;
+    let mut out = String::with_capacity(SESSION_PASSWORD_LEN);
+    for byte in raw {
+        out.push(char::from(SESSION_PASSWORD_ALPHABET[(byte & 0x1F) as usize]));
+    }
+    Ok(out)
 }
 
 /// Hashes `password` with Argon2id using [`Argon2Params::desktop_default`] and a fresh CSPRNG salt.
@@ -183,4 +211,22 @@ fn parse_phc(phc: &str) -> Result<ParsedPhc, CoreError> {
         salt,
         expected,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_session_password;
+
+    #[test]
+    fn generated_session_password_is_valid_unambiguous_and_random() {
+        const ALLOWED: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let first = generate_session_password().unwrap_or_default();
+        let second = generate_session_password().unwrap_or_default();
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        assert!(first.chars().all(|c| ALLOWED.contains(c)));
+        assert!(second.chars().all(|c| ALLOWED.contains(c)));
+        assert_ne!(first, second);
+        assert!(rr_api_types::validate_password(&first).is_ok());
+    }
 }

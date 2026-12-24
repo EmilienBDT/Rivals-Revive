@@ -170,6 +170,81 @@ fn view_session_card<'a>(
         )));
     }
     card = card.push(players_row);
+
+    if is_private {
+        if let Some(host_pw) = session.host_password.as_deref() {
+            let revealed = join.show_host_session_password_gids.contains(&session.gid);
+            let shown_pw = if revealed { host_pw } else { "••••••••" };
+            let eye_label = if revealed { "Hide" } else { "Show" };
+            let copied = matches!(join.copied_host_session_password, Some((gid, s)) if gid == session.gid && s > 0);
+            let copy_label = if copied { "✓" } else { "⧉" };
+            let is_editing = join.editing_host_password_gid == Some(session.gid);
+
+            let mut host_row = row![
+                selectable_text(format!("Password: {shown_pw}")).width(Length::Fill),
+                button(text(eye_label))
+                    .on_press(Message::Join(JoinMessage::ToggleShowHostSessionPassword(session.gid))),
+                button(text(copy_label))
+                    .on_press(Message::Join(JoinMessage::CopyHostSessionPassword(session.gid))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if !is_editing {
+                host_row = host_row.push(
+                    button(text("Change"))
+                        .on_press(Message::Join(JoinMessage::StartEditHostSessionPassword(session.gid))),
+                );
+            }
+            card = card.push(host_row);
+
+            if is_editing {
+                let edit_eye = if join.show_edit_host_password { "Hide" } else { "Show" };
+                let save_btn = button(text("Save")).on_press_maybe(
+                    (!join.updating_host_password)
+                        .then_some(Message::Join(JoinMessage::SaveHostSessionPassword(session.gid))),
+                );
+                card = card.push(
+                    row![
+                        text_input("", join.edit_host_password_input.as_str())
+                            .secure(!join.show_edit_host_password)
+                            .on_input(|val| {
+                                Message::Join(JoinMessage::EditHostSessionPasswordChanged(val))
+                            })
+                            .width(Length::Fill),
+                        button(text(edit_eye))
+                            .on_press(Message::Join(JoinMessage::ToggleShowEditHostSessionPassword)),
+                        save_btn,
+                        button(text("Cancel"))
+                            .on_press(Message::Join(JoinMessage::CancelEditHostSessionPassword)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+        } else if selected {
+            let eye_label = if join.show_join_session_password { "Hide" } else { "Show" };
+            let copy_label = if join.copied_join_session_password_secs > 0 { "✓" } else { "⧉" };
+            card = card.push(
+                column![
+                    selectable_text("Session Password"),
+                    row![
+                        text_input("", join.join_session_password.as_str())
+                            .secure(!join.show_join_session_password)
+                            .on_input(|val| Message::Join(JoinMessage::JoinSessionPasswordChanged(val)))
+                            .width(Length::Fill),
+                        button(text(eye_label))
+                            .on_press(Message::Join(JoinMessage::ToggleShowJoinSessionPassword)),
+                        button(text(copy_label))
+                            .on_press(Message::Join(JoinMessage::CopyJoinSessionPassword)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4),
+            );
+        }
+    }
+
     container(card).padding(8).into()
 }
 
@@ -243,7 +318,7 @@ fn view_new_session_form(join: &JoinState) -> Element<'_, Message> {
             "⧉"
         };
         let pwd_col = column![
-            selectable_text("Session Password (optional)"),
+            selectable_text("Session Password"),
             row![
                 text_input("", join.new_session_password.as_str())
                     .secure(!join.show_new_session_password)

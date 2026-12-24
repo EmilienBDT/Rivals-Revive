@@ -561,6 +561,31 @@ impl ConnectedHostSession {
         Ok(())
     }
 
+    /// Updates the password for private session `gid` (allowed strictly for the current host).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the RPC fails or the server rejects the password change.
+    pub async fn update_session_password(
+        &self,
+        gid: i64,
+        new_password: String,
+    ) -> Result<(), ClientError> {
+        let req = ControlRequest::UpdateSessionPassword {
+            gid,
+            persona_id: self.persona_id,
+            new_password,
+        };
+        let reply = send_control_rpc(&self.connection, &req, self.rpc_timeout).await?;
+        match reply {
+            ControlResponse::SessionPasswordUpdated { ok: true, .. } => Ok(()),
+            ControlResponse::Error { message } => Err(ClientError::Handshake(message)),
+            other => Err(ClientError::Handshake(format!(
+                "unexpected UpdateSessionPassword reply: {other:?}"
+            ))),
+        }
+    }
+
     /// Returns the display name of the connected server.
     #[must_use]
     pub fn server_name(&self) -> &str {

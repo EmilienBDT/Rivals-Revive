@@ -392,6 +392,7 @@ impl GameManagerEngine {
     /// # Errors
     ///
     /// Returns [`ProtocolError::TdfEncode`] if building notifications fails.
+    #[allow(clippy::too_many_lines)]
     pub fn start_matchmaking_with_options(
         &mut self,
         requester_uid: i64,
@@ -408,7 +409,13 @@ impl GameManagerEngine {
 
         let avoid: BTreeSet<i64> = request.avoid_game_ids.into_iter().collect();
         let chosen_gid = match preference {
-            SessionJoinPreference::Auto => self.find_public_game(requester_uid, &avoid, now_secs),
+            SessionJoinPreference::Auto => request
+                .game_params
+                .attributes
+                .get("gameMembershipRequirements")
+                .is_none_or(|v| v == "Public")
+                .then(|| self.find_public_game(requester_uid, &avoid, now_secs))
+                .flatten(),
             SessionJoinPreference::JoinSession(target_gid) => {
                 if self.games.get(&target_gid).is_some_and(|g| {
                     !g.players.contains_key(&requester_uid)

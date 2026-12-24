@@ -400,6 +400,7 @@ fn control_response_roundtrip() -> TestResult {
         max_players: usize::from(SESSION_MAX_PLAYERS),
         migrated: false,
         joinable: true,
+        host_password: None,
     };
 
     let resps = [

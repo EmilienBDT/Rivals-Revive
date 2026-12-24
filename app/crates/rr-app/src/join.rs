@@ -188,6 +188,28 @@ pub enum JoinMessage {
     ToggleShowNewSessionPassword,
     /// Copy new session password to clipboard.
     CopyNewSessionPassword,
+    /// Password entered to join a selected existing private session changed.
+    JoinSessionPasswordChanged(String),
+    /// Toggle plaintext visibility on the join-private-session password.
+    ToggleShowJoinSessionPassword,
+    /// Copy the join-private-session password to clipboard.
+    CopyJoinSessionPassword,
+    /// Toggle plaintext visibility of a private session's host-only password.
+    ToggleShowHostSessionPassword(i64),
+    /// Copy a private session's host-only password to clipboard.
+    CopyHostSessionPassword(i64),
+    /// Open inline password editor for a hosted private session.
+    StartEditHostSessionPassword(i64),
+    /// Inline replacement password text changed.
+    EditHostSessionPasswordChanged(String),
+    /// Toggle plaintext visibility on the inline replacement password field.
+    ToggleShowEditHostSessionPassword,
+    /// Cancel inline password editing.
+    CancelEditHostSessionPassword,
+    /// Submit replacement password to the server.
+    SaveHostSessionPassword(i64),
+    /// Server reply for updating a hosted private session's password.
+    HostSessionPasswordUpdated(Result<i64, String>),
     /// Session preference RPC finished.
     PreferenceApplied(Result<(), String>),
     /// Toggle collapsible Advanced Options in Session Browser.
@@ -241,8 +263,26 @@ pub enum JoinEffect {
         preference: WireSessionPreference,
         /// Optional custom session name.
         session_name: Option<String>,
-        /// Optional password for new private session.
+        /// Optional password for new/joined private session.
         session_password: Option<String>,
+    },
+    /// Send the session routing preference, await server validation, then launch the game.
+    ApplyPreferenceAndLaunch {
+        /// Selected wire preference.
+        preference: WireSessionPreference,
+        /// Optional custom session name.
+        session_name: Option<String>,
+        /// Password for creating or joining a private session (zeroized on drop).
+        session_password: Option<Zeroizing<String>>,
+        /// Game launch options.
+        launch_options: GameLaunchOptions,
+    },
+    /// Request password rotation for a hosted private session.
+    UpdateSessionPassword {
+        /// Target private session identifier (`GID`).
+        gid: i64,
+        /// Replacement password (zeroized on drop).
+        new_password: Zeroizing<String>,
     },
     /// Persist custom launch arguments in `config.json`.
     PersistLaunchArgs(String),
@@ -292,14 +332,32 @@ pub struct JoinState {
     pub connected_auto_refresh_countdown_secs: u64,
     /// Selected session preference before launching the game.
     pub selected_session: SessionSelection,
-    /// Optional custom name when creating a new public or private session.
+    /// Optional name when creating a new public or private session.
     pub new_session_name: String,
-    /// Optional password when creating a new private session.
+    /// Mandatory password when creating a new private session.
     pub new_session_password: Zeroizing<String>,
     /// `true` when the new private session password is visible.
     pub show_new_session_password: bool,
     /// Remaining seconds showing `✓` on the new session password copy button.
     pub copied_new_session_password_secs: u8,
+    /// Password entered to join an existing private session (non-host).
+    pub join_session_password: Zeroizing<String>,
+    /// `true` when the join-private-session password is visible.
+    pub show_join_session_password: bool,
+    /// Remaining seconds showing `✓` on the join-private-session password copy button.
+    pub copied_join_session_password_secs: u8,
+    /// Private session `GID`s whose host password is currently revealed in plaintext.
+    pub show_host_session_password_gids: std::collections::BTreeSet<i64>,
+    /// `(gid, seconds)` showing `✓` on a hosted private session's copy button.
+    pub copied_host_session_password: Option<(i64, u8)>,
+    /// Hosted private session `GID` currently open for inline password editing.
+    pub editing_host_password_gid: Option<i64>,
+    /// Replacement password draft while editing a hosted private session.
+    pub edit_host_password_input: Zeroizing<String>,
+    /// `true` when the inline replacement password input is visible.
+    pub show_edit_host_password: bool,
+    /// `true` while a password update RPC is in flight.
+    pub updating_host_password: bool,
     /// Whether Advanced Options are expanded.
     pub show_advanced_launch: bool,
     /// Digits-only FPS Cap input text currently being edited.
@@ -348,6 +406,15 @@ impl JoinState {
             new_session_password: Zeroizing::new(String::new()),
             show_new_session_password: false,
             copied_new_session_password_secs: 0,
+            join_session_password: Zeroizing::new(String::new()),
+            show_join_session_password: false,
+            copied_join_session_password_secs: 0,
+            show_host_session_password_gids: std::collections::BTreeSet::new(),
+            copied_host_session_password: None,
+            editing_host_password_gid: None,
+            edit_host_password_input: Zeroizing::new(String::new()),
+            show_edit_host_password: false,
+            updating_host_password: false,
             show_advanced_launch: false,
             fps_cap_input: String::new(),
             committed_fps_cap: None,
@@ -427,6 +494,11 @@ impl JoinState {
         self.copied_private_password_secs = self.copied_private_password_secs.saturating_sub(1);
         self.copied_new_session_password_secs =
             self.copied_new_session_password_secs.saturating_sub(1);
+        self.copied_join_session_password_secs =
+            self.copied_join_session_password_secs.saturating_sub(1);
+        if let Some((gid, secs)) = self.copied_host_session_password {
+            self.copied_host_session_password = (secs > 1).then_some((gid, secs - 1));
+        }
 
         let mut effects = Vec::new();
         if self.is_connected() {
@@ -517,13 +589,32 @@ impl JoinState {
                 self.connection = JoinConnectionStatus::Disconnected;
                 self.selected_session = SessionSelection::Auto;
                 self.sessions_refresh_cooldown_secs = 0;
+                self.reset_session_password_ui_state();
                 vec![JoinEffect::SetTrayStatus(TrayStatus::Idle)]
             }
             JoinMessage::RefreshSessionsClicked => self.handle_refresh_sessions(),
             JoinMessage::SessionsRefreshed(res) => self.handle_sessions_refreshed(res),
             JoinMessage::SelectSession(selection) => {
+                self.launch_feedback = None;
+                if matches!(selection, SessionSelection::Existing(gid) if self.selected_session != SessionSelection::Existing(gid))
+                {
+                    self.join_session_password = Zeroizing::new(String::new());
+                    self.show_join_session_password = false;
+                }
                 self.selected_session = selection;
-                self.emit_preference_effect()
+                match selection {
+                    SessionSelection::NewPrivate => {
+                        if validate_password(self.new_session_password.as_str()).is_ok() {
+                            self.emit_preference_effect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    SessionSelection::Existing(_) if self.selected_session_is_private_non_host() => {
+                        Vec::new()
+                    }
+                    _ => self.emit_preference_effect(),
+                }
             }
             JoinMessage::NewSessionNameChanged(name) => {
                 self.new_session_name = name;
@@ -545,6 +636,75 @@ impl JoinState {
                     vec![JoinEffect::CopyToClipboard(
                         self.new_session_password.as_str().to_owned(),
                     )]
+                }
+            }
+            JoinMessage::JoinSessionPasswordChanged(pwd) => {
+                self.join_session_password = Zeroizing::new(pwd);
+                Vec::new()
+            }
+            JoinMessage::ToggleShowJoinSessionPassword => {
+                self.show_join_session_password = !self.show_join_session_password;
+                Vec::new()
+            }
+            JoinMessage::CopyJoinSessionPassword => {
+                if self.join_session_password.is_empty() {
+                    Vec::new()
+                } else {
+                    self.copied_join_session_password_secs = COPY_FEEDBACK_SECS;
+                    vec![JoinEffect::CopyToClipboard(
+                        self.join_session_password.as_str().to_owned(),
+                    )]
+                }
+            }
+            JoinMessage::ToggleShowHostSessionPassword(gid) => {
+                if !self.show_host_session_password_gids.remove(&gid) {
+                    self.show_host_session_password_gids.insert(gid);
+                }
+                Vec::new()
+            }
+            JoinMessage::CopyHostSessionPassword(gid) => {
+                let Some(pw) = self.host_password_for_session(gid).map(str::to_owned) else {
+                    return Vec::new();
+                };
+                self.copied_host_session_password = Some((gid, COPY_FEEDBACK_SECS));
+                vec![JoinEffect::CopyToClipboard(pw)]
+            }
+            JoinMessage::StartEditHostSessionPassword(gid) => {
+                self.editing_host_password_gid = Some(gid);
+                self.edit_host_password_input = Zeroizing::new(String::new());
+                self.show_edit_host_password = false;
+                self.launch_feedback = None;
+                Vec::new()
+            }
+            JoinMessage::EditHostSessionPasswordChanged(pwd) => {
+                self.edit_host_password_input = Zeroizing::new(pwd);
+                Vec::new()
+            }
+            JoinMessage::ToggleShowEditHostSessionPassword => {
+                self.show_edit_host_password = !self.show_edit_host_password;
+                Vec::new()
+            }
+            JoinMessage::CancelEditHostSessionPassword => {
+                self.editing_host_password_gid = None;
+                self.edit_host_password_input = Zeroizing::new(String::new());
+                self.show_edit_host_password = false;
+                Vec::new()
+            }
+            JoinMessage::SaveHostSessionPassword(gid) => self.handle_save_host_password(gid),
+            JoinMessage::HostSessionPasswordUpdated(res) => {
+                self.updating_host_password = false;
+                match res {
+                    Ok(_gid) => {
+                        self.editing_host_password_gid = None;
+                        self.edit_host_password_input = Zeroizing::new(String::new());
+                        self.show_edit_host_password = false;
+                        self.launch_feedback = Some("Session password updated.".to_owned());
+                        vec![JoinEffect::RefreshSessions]
+                    }
+                    Err(err) => {
+                        self.launch_feedback = Some(err);
+                        Vec::new()
+                    }
                 }
             }
             JoinMessage::PreferenceApplied(res) => {
@@ -679,6 +839,7 @@ impl JoinState {
                 self.connection = JoinConnectionStatus::Connected(snap);
                 self.selected_session = SessionSelection::Auto;
                 self.connected_auto_refresh_countdown_secs = CONNECTED_AUTO_REFRESH_SECS;
+                self.reset_session_password_ui_state();
                 vec![JoinEffect::SetTrayStatus(TrayStatus::Connected)]
             }
             Err(failure) => {
@@ -776,6 +937,63 @@ impl JoinState {
         }
     }
 
+    fn reset_session_password_ui_state(&mut self) {
+        self.join_session_password = Zeroizing::new(String::new());
+        self.show_join_session_password = false;
+        self.copied_join_session_password_secs = 0;
+        self.show_host_session_password_gids.clear();
+        self.copied_host_session_password = None;
+        self.editing_host_password_gid = None;
+        self.edit_host_password_input = Zeroizing::new(String::new());
+        self.show_edit_host_password = false;
+        self.updating_host_password = false;
+    }
+
+    fn selected_session_entry(&self) -> Option<&WireSessionSummary> {
+        let SessionSelection::Existing(gid) = self.selected_session else {
+            return None;
+        };
+        let JoinConnectionStatus::Connected(snap) = &self.connection else {
+            return None;
+        };
+        snap.sessions.iter().find(|s| s.gid == gid)
+    }
+
+    fn host_password_for_session(&self, gid: i64) -> Option<&str> {
+        let JoinConnectionStatus::Connected(snap) = &self.connection else {
+            return None;
+        };
+        snap.sessions
+            .iter()
+            .find(|s| s.gid == gid)
+            .and_then(|s| s.host_password.as_deref())
+    }
+
+    fn selected_session_is_private_non_host(&self) -> bool {
+        self.selected_session_entry()
+            .is_some_and(|s| !s.is_public && s.host_password.is_none())
+    }
+
+    fn handle_save_host_password(&mut self, gid: i64) -> Vec<JoinEffect> {
+        if self.updating_host_password {
+            return Vec::new();
+        }
+        if self.edit_host_password_input.trim().is_empty() {
+            self.launch_feedback = Some("Please enter a password.".to_owned());
+            return Vec::new();
+        }
+        if let Err(err) = validate_password(self.edit_host_password_input.as_str()) {
+            self.launch_feedback = Some(format!("Invalid session password: {err}"));
+            return Vec::new();
+        }
+        self.updating_host_password = true;
+        self.launch_feedback = None;
+        vec![JoinEffect::UpdateSessionPassword {
+            gid,
+            new_password: self.edit_host_password_input.clone(),
+        }]
+    }
+
     fn handle_launch_clicked(&mut self) -> Vec<JoinEffect> {
         if !self.is_connected() {
             self.launch_feedback = Some("Connect to a server before launching the game.".to_owned());
@@ -789,15 +1007,61 @@ impl JoinState {
             return Vec::new();
         }
 
-        let mut effects = self.emit_preference_effect();
-        effects.push(JoinEffect::LaunchGame(GameLaunchOptions {
-            offer_id: None,
-            fps_cap: self.committed_fps_cap,
-            custom_args: self.custom_args.clone(),
-            allow_steam_fallback: true,
-            prefer_direct_exe: false,
-        }));
-        effects
+        let session_password = match self.selected_session {
+            SessionSelection::NewPrivate => {
+                if self.new_session_password.trim().is_empty() {
+                    self.launch_feedback =
+                        Some("Please enter a password to create a private session.".to_owned());
+                    return Vec::new();
+                }
+                if let Err(err) = validate_password(self.new_session_password.as_str()) {
+                    self.launch_feedback = Some(format!("Invalid session password: {err}"));
+                    return Vec::new();
+                }
+                Some(self.new_session_password.clone())
+            }
+            SessionSelection::Existing(gid) => {
+                if let Some(host_pw) = self.host_password_for_session(gid) {
+                    Some(Zeroizing::new(host_pw.to_owned()))
+                } else if self.selected_session_is_private_non_host() {
+                    if self.join_session_password.trim().is_empty() {
+                        self.launch_feedback =
+                            Some("Please enter the session password.".to_owned());
+                        return Vec::new();
+                    }
+                    if let Err(err) = validate_password(self.join_session_password.as_str()) {
+                        self.launch_feedback = Some(format!("Invalid session password: {err}"));
+                        return Vec::new();
+                    }
+                    Some(self.join_session_password.clone())
+                } else {
+                    None
+                }
+            }
+            SessionSelection::Auto | SessionSelection::NewPublic => None,
+        };
+
+        let session_name = match self.selected_session {
+            SessionSelection::NewPublic | SessionSelection::NewPrivate => {
+                let trimmed = self.new_session_name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            SessionSelection::Auto | SessionSelection::Existing(_) => None,
+        };
+
+        self.launch_feedback = None;
+        vec![JoinEffect::ApplyPreferenceAndLaunch {
+            preference: self.selected_session.to_wire(),
+            session_name,
+            session_password,
+            launch_options: GameLaunchOptions {
+                offer_id: None,
+                fps_cap: self.committed_fps_cap,
+                custom_args: self.custom_args.clone(),
+                allow_steam_fallback: true,
+                prefer_direct_exe: false,
+            },
+        }]
     }
 }
 
@@ -1146,6 +1410,47 @@ impl JoinRuntime {
             .await
             .map_err(|err| err.user_summary())?;
         Ok(())
+    }
+
+    /// Sends the one-shot session routing preference, waits for server validation, and only
+    /// launches Need for Speed Rivals if the server accepts the preference/password.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-safe error string if validation, RPC, or launching fails.
+    pub async fn apply_preference_and_launch(
+        &self,
+        preference: WireSessionPreference,
+        session_name: Option<String>,
+        session_password: Option<Zeroizing<String>>,
+        options: GameLaunchOptions,
+    ) -> Result<String, String> {
+        let pwd = session_password.map(|p| p.as_str().to_owned());
+        self.apply_session_preference(preference, session_name, pwd)
+            .await?;
+        self.launch_game(options).await
+    }
+
+    /// Updates the password for hosted private session `gid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-safe error string if not connected or the server rejects the update.
+    pub async fn update_session_password(
+        &self,
+        gid: i64,
+        new_password: Zeroizing<String>,
+    ) -> Result<i64, String> {
+        let guard = self.active.lock().await;
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| "Not connected to any server.".to_owned())?;
+        active
+            .session
+            .update_session_password(gid, new_password.as_str().to_owned())
+            .await
+            .map_err(|err| err.user_summary())?;
+        Ok(gid)
     }
 
     /// Propagates a live avatar addition, replacement, or deletion to the connected host.

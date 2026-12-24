@@ -35,8 +35,8 @@ pub use logging::{
 pub use paths::{AppPaths, HOME_ENV_VAR};
 pub use security::{
     Argon2Params, LocalSecretStore, MasterKey, Redacted, decrypt_with_key, encrypt_with_key,
-    hash_password, hash_password_with_params, redact_secrets, restrict_path_to_current_user,
-    verify_password,
+    generate_session_password, hash_password, hash_password_with_params, redact_secrets,
+    restrict_path_to_current_user, verify_password,
 };
 
 /// Public display name of the application.

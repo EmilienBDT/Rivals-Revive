@@ -68,7 +68,7 @@ pub struct WireSessionPlayer {
 }
 
 /// Public session snapshot transmitted to the in-app session browser.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSessionSummary {
     /// Unique `Blaze` game identifier (`GID`).
     pub gid: i64,
@@ -90,6 +90,30 @@ pub struct WireSessionSummary {
     pub migrated: bool,
     /// `true` when a new player can join this session right now.
     pub joinable: bool,
+    /// Private session password disclosed strictly to the current session host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_password: Option<String>,
+}
+
+impl fmt::Debug for WireSessionSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireSessionSummary")
+            .field("gid", &self.gid)
+            .field("name", &self.name)
+            .field("is_public", &self.is_public)
+            .field("host_uid", &self.host_uid)
+            .field("host_name", &self.host_name)
+            .field("players", &self.players)
+            .field("player_count", &self.player_count)
+            .field("max_players", &self.max_players)
+            .field("migrated", &self.migrated)
+            .field("joinable", &self.joinable)
+            .field(
+                "host_password",
+                &self.host_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Initial authenticated identity payload sent by a client right after the `iroh`
@@ -167,12 +191,12 @@ impl ClientHandshakePayload {
 }
 
 /// Request sent by a client over `TunnelChannel::ControlRpc`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlRequest {
     /// Authenticated identity and capability exchange before launching the game.
     Handshake(ClientHandshakePayload),
-    /// Requests the current list of active public `AllDrive` sessions.
+    /// Requests the current list of active `AllDrive` sessions.
     ListSessions,
     /// Registers a one-shot session routing preference for the upcoming game launch.
     SetJoinPreference {
@@ -184,7 +208,7 @@ pub enum ControlRequest {
         /// Optional custom display name when creating a new public or private session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_name: Option<String>,
-        /// Optional password when creating a new private session (never logged in plaintext).
+        /// Password when creating or joining a private session (never logged in plaintext).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_password: Option<String>,
     },
@@ -197,6 +221,58 @@ pub enum ControlRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_base64: Option<String>,
     },
+    /// Updates the password of a private session (allowed strictly for the current host).
+    UpdateSessionPassword {
+        /// Target private session identifier (`GID`).
+        gid: i64,
+        /// Optional `PersonaId` / UID target (falls back to the peer's handshake identity).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        persona_id: Option<i64>,
+        /// Replacement password (never logged in plaintext).
+        new_password: String,
+    },
+}
+
+impl fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handshake(payload) => f.debug_tuple("Handshake").field(payload).finish(),
+            Self::ListSessions => f.write_str("ListSessions"),
+            Self::SetJoinPreference {
+                persona_id,
+                preference,
+                session_name,
+                session_password,
+            } => f
+                .debug_struct("SetJoinPreference")
+                .field("persona_id", persona_id)
+                .field("preference", preference)
+                .field("session_name", session_name)
+                .field(
+                    "session_password",
+                    &session_password.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            Self::UpdateAvatar {
+                persona_id,
+                avatar_base64,
+            } => f
+                .debug_struct("UpdateAvatar")
+                .field("persona_id", persona_id)
+                .field("avatar_base64_len", &avatar_base64.as_ref().map(String::len))
+                .finish(),
+            Self::UpdateSessionPassword {
+                gid,
+                persona_id,
+                new_password,
+            } => f
+                .debug_struct("UpdateSessionPassword")
+                .field("gid", gid)
+                .field("persona_id", persona_id)
+                .field("new_password", &(!new_password.is_empty()).then_some("[REDACTED]"))
+                .finish(),
+        }
+    }
 }
 
 /// Response emitted by the host over `TunnelChannel::ControlRpc`.
@@ -275,6 +351,13 @@ pub enum ControlResponse {
         ok: bool,
         /// `true` when an avatar is now stored for this player on the host.
         has_avatar: bool,
+    },
+    /// Acknowledgement for [`ControlRequest::UpdateSessionPassword`].
+    SessionPasswordUpdated {
+        /// Target private session identifier (`GID`).
+        gid: i64,
+        /// `true` when the password was rotated successfully.
+        ok: bool,
     },
     /// Generic malformed/rejected control request error.
     Error {

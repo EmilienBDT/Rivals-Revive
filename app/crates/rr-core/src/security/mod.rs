@@ -13,6 +13,9 @@ pub mod redact;
 pub mod secret_box;
 
 pub use acl::restrict_path_to_current_user;
-pub use password::{Argon2Params, hash_password, hash_password_with_params, verify_password};
+pub use password::{
+    Argon2Params, generate_session_password, hash_password, hash_password_with_params,
+    verify_password,
+};
 pub use redact::{Redacted, redact_secrets};
 pub use secret_box::{LocalSecretStore, MasterKey, decrypt_with_key, encrypt_with_key};

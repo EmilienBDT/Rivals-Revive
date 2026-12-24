@@ -2,12 +2,16 @@
 //! `GameManager` (strictly capped at `6` players per session), `ByteVault`,
 //! `NFS`/`SpeedWalls`, per-player notification channels, and atomic local storage.
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use rr_api_types::{DEFAULT_MAX_PLAYERS, WireOnlinePlayer, is_server_full};
-use rr_core::AppPaths;
+use rr_api_types::{DEFAULT_MAX_PLAYERS, WireOnlinePlayer, is_server_full, validate_password};
+use rr_core::{
+    AppPaths, Argon2Params, MasterKey, decrypt_with_key, encrypt_with_key,
+    generate_session_password, hash_password_with_params, verify_password,
+};
 use rr_protocol::blaze::{
     BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, CMD_AUTH_LIST_USER_ENTITLEMENTS2,
     CMD_AUTH_ORIGIN_LOGIN, CMD_USER_SESSIONS_RESUME_SESSION, CMD_USER_SESSIONS_UPDATE_NETWORK_INFO,
@@ -134,7 +138,7 @@ pub struct SessionPlayerSummary {
 }
 
 /// Snapshot summary of one active `AllDrive` session for the host panel and in-app session browser.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     /// Unique `Blaze` game identifier (`GID`).
     pub gid: i64,
@@ -158,6 +162,30 @@ pub struct SessionSummary {
     pub migrated: bool,
     /// `true` when a new player can join this session via public browsing/matchmaking.
     pub joinable: bool,
+    /// Private session password disclosed strictly to the current session host.
+    pub host_password: Option<String>,
+}
+
+impl fmt::Debug for SessionSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSummary")
+            .field("gid", &self.gid)
+            .field("name", &self.name)
+            .field("is_public", &self.is_public)
+            .field("host_uid", &self.host_uid)
+            .field("host_name", &self.host_name)
+            .field("players", &self.players)
+            .field("player_count", &self.player_count)
+            .field("max_players", &self.max_players)
+            .field("state", &self.state)
+            .field("migrated", &self.migrated)
+            .field("joinable", &self.joinable)
+            .field(
+                "host_password",
+                &self.host_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Complete real-time lobby snapshot used by the Host UI, Worker heartbeats, and session browser.
@@ -277,6 +305,20 @@ struct OnlinePlayerRecord {
     disconnect_tx: Option<watch::Sender<bool>>,
 }
 
+struct PrivateSessionSecret {
+    password_hash: String,
+    sealed_password: Vec<u8>,
+}
+
+impl fmt::Debug for PrivateSessionSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateSessionSecret")
+            .field("password_hash", &"[REDACTED]")
+            .field("sealed_password_len", &self.sealed_password.len())
+            .finish()
+    }
+}
+
 /// Central multi-session lobby state coordinating all connected clients.
 #[derive(Debug)]
 pub struct LobbyManager {
@@ -296,6 +338,8 @@ pub struct LobbyManager {
     pending_handshakes_by_persona: BTreeMap<i64, StoredHandshakeMeta>,
     pending_handshakes_by_slot: BTreeMap<u16, PreBlazeHandshakeInput>,
     peer_slot_identities: BTreeMap<u16, Option<i64>>,
+    session_secret_key: MasterKey,
+    session_passwords: BTreeMap<i64, PrivateSessionSecret>,
     ban_list: BanList,
     moderation_history: VecDeque<ModerationEvent>,
     moderation_tx: broadcast::Sender<ModerationEvent>,
@@ -376,6 +420,8 @@ impl LobbyManager {
             }
         }
 
+        let session_secret_key =
+            MasterKey::generate().map_err(|err| ServerError::Internal(err.to_string()))?;
         let (moderation_tx, _) = broadcast::channel(256);
         Ok(Self {
             game_manager: GameManagerEngine::new(config.game_manager),
@@ -394,6 +440,8 @@ impl LobbyManager {
             pending_handshakes_by_persona: BTreeMap::new(),
             pending_handshakes_by_slot: BTreeMap::new(),
             peer_slot_identities: BTreeMap::new(),
+            session_secret_key,
+            session_passwords: BTreeMap::new(),
             ban_list,
             moderation_history: VecDeque::new(),
             moderation_tx,
@@ -629,7 +677,7 @@ impl LobbyManager {
             online_players: self.online_count(),
             max_players: self.config.server_max_players,
             active_sessions: self.active_session_count(),
-            sessions: self.list_all_sessions(),
+            sessions: self.list_all_sessions_for_peer(peer_slot),
             players: self.list_online_players(),
         }
     }
@@ -1268,6 +1316,7 @@ impl LobbyManager {
             .disconnect_player(uid, now_secs)
             .map_err(|err| ServerError::Internal(err.to_string()))?;
         self.refresh_player_sessions();
+        self.ensure_private_session_passwords(None);
         self.deliver_to_peers(&notifications, None);
         self.emit_session_diff(&before, now_secs);
         if let Some(info) = removed_info {
@@ -1294,6 +1343,7 @@ impl LobbyManager {
             .game_manager
             .tick_migrations(now_secs)
             .map_err(|err| ServerError::Internal(err.to_string()))?;
+        self.ensure_private_session_passwords(None);
         self.deliver_to_peers(&notifications, None);
         Ok(notifications)
     }
@@ -1435,13 +1485,200 @@ impl LobbyManager {
     /// Lists all active public sessions for the in-app session browser.
     #[must_use]
     pub fn list_public_sessions(&self) -> Vec<SessionSummary> {
-        self.build_session_summaries(true)
+        self.build_session_summaries(true, None)
     }
 
-    /// Lists all active sessions (public and private) for the in-app session browser.
+    /// Lists all active sessions (public and private) without disclosing any host password.
     #[must_use]
     pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
-        self.build_session_summaries(false)
+        self.build_session_summaries(false, None)
+    }
+
+    /// Lists all active sessions tailored for `peer_slot`, disclosing `host_password`
+    /// strictly for private sessions currently hosted by that peer.
+    #[must_use]
+    pub fn list_all_sessions_for_peer(&self, peer_slot: u16) -> Vec<SessionSummary> {
+        let requester_uid = self.resolve_uid_for_peer_slot(peer_slot);
+        self.build_session_summaries(false, requester_uid)
+    }
+
+    /// Returns `true` when `gid` currently has a password secret stored on the server.
+    #[must_use]
+    pub fn is_session_password_protected(&self, gid: i64) -> bool {
+        self.session_passwords.contains_key(&gid)
+    }
+
+    /// Validates private-session password rules before storing a one-shot join preference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-safe error string when creating a private session without a valid
+    /// password, joining a missing session, or joining a private session with a missing or
+    /// incorrect password.
+    pub fn set_join_preference_validated_for_peer(
+        &mut self,
+        peer_slot: u16,
+        persona_id: Option<i64>,
+        preference: SessionJoinPreference,
+        options: SessionCreationOptions,
+    ) -> Result<bool, String> {
+        match preference {
+            SessionJoinPreference::CreateNewPrivate => {
+                let raw = options
+                    .session_password
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| {
+                        "Please enter a password to create a private session.".to_owned()
+                    })?;
+                validate_password(raw).map_err(|err| format!("Invalid session password: {err}"))?;
+            }
+            SessionJoinPreference::JoinSession(gid) => {
+                let Some(game) = self.game_manager.game(gid) else {
+                    return Err(format!("Session #{gid} is no longer active."));
+                };
+                if !game.is_public() {
+                    let raw = options
+                        .session_password
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .ok_or_else(|| "Please enter the session password.".to_owned())?;
+                    if !self.verify_private_session_password(gid, raw) {
+                        return Err("Incorrect session password.".to_owned());
+                    }
+                }
+            }
+            SessionJoinPreference::Auto | SessionJoinPreference::CreateNewPublic => {}
+        }
+        Ok(self.set_join_preference_with_options_for_peer(
+            peer_slot, persona_id, preference, options,
+        ))
+    }
+
+    /// Updates the password for private session `gid`. Allowed strictly for the current host
+    /// (including after host migration).
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-safe error string if the session is missing, public, the caller is not
+    /// the current host, or the replacement password fails validation.
+    pub fn update_private_session_password_for_peer(
+        &mut self,
+        peer_slot: u16,
+        persona_id: Option<i64>,
+        gid: i64,
+        new_password: &str,
+    ) -> Result<(), String> {
+        let requester_uid = self.resolve_uid_for_peer_slot(peer_slot).or(persona_id);
+        let Some(game) = self.game_manager.game(gid) else {
+            return Err(format!("Session #{gid} is no longer active."));
+        };
+        if game.is_public() {
+            return Err("Only private sessions have a password.".to_owned());
+        }
+        if requester_uid != Some(game.host_uid) {
+            return Err("Only the current session host can change the password.".to_owned());
+        }
+        self.seal_and_store_session_password(gid, new_password)
+    }
+
+    fn resolve_uid_for_peer_slot(&self, peer_slot: u16) -> Option<i64> {
+        self.online_players
+            .iter()
+            .find(|(_, rec)| rec.info.peer_slot == Some(peer_slot))
+            .map(|(&uid, _)| uid)
+            .or_else(|| self.peer_slot_identities.get(&peer_slot).copied().flatten())
+            .or_else(|| {
+                self.connected_lobby_peers
+                    .get(&peer_slot)
+                    .and_then(|p| p.persona_id)
+            })
+    }
+
+    fn seal_and_store_session_password(&mut self, gid: i64, password: &str) -> Result<(), String> {
+        if password.trim().is_empty() {
+            return Err("Please enter a password.".to_owned());
+        }
+        validate_password(password).map_err(|err| format!("Invalid session password: {err}"))?;
+        let params = if cfg!(test) {
+            Argon2Params::fast_for_tests()
+        } else {
+            Argon2Params::session_default()
+        };
+        let password_hash =
+            hash_password_with_params(password, params).map_err(|err| err.to_string())?;
+        let sealed_password =
+            encrypt_with_key(&self.session_secret_key, password.as_bytes(), &gid.to_le_bytes())
+                .map_err(|err| err.to_string())?;
+        self.session_passwords.insert(
+            gid,
+            PrivateSessionSecret {
+                password_hash,
+                sealed_password,
+            },
+        );
+        Ok(())
+    }
+
+    fn decrypt_session_password_for_host(
+        &self,
+        gid: i64,
+        requester_uid: Option<i64>,
+    ) -> Option<String> {
+        let game = self.game_manager.game(gid)?;
+        if game.is_public() || requester_uid != Some(game.host_uid) {
+            return None;
+        }
+        let secret = self.session_passwords.get(&gid)?;
+        let bytes = decrypt_with_key(
+            &self.session_secret_key,
+            &secret.sealed_password,
+            &gid.to_le_bytes(),
+        )
+        .ok()?;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+
+    fn verify_private_session_password(&self, gid: i64, candidate: &str) -> bool {
+        let Some(secret) = self.session_passwords.get(&gid) else {
+            return false;
+        };
+        verify_password(candidate, &secret.password_hash).unwrap_or(false)
+    }
+
+    fn ensure_private_session_passwords(&mut self, explicit: Option<(i64, String)>) {
+        let active_private_gids: BTreeSet<i64> = self
+            .game_manager
+            .games()
+            .filter(|g| !g.is_public())
+            .map(|g| g.gid)
+            .collect();
+        self.session_passwords
+            .retain(|gid, _| active_private_gids.contains(gid));
+
+        if let Some((gid, pwd)) = explicit
+            && active_private_gids.contains(&gid)
+            && let Err(err) = self.seal_and_store_session_password(gid, &pwd)
+        {
+            tracing::warn!(gid, error = %err, "failed to store explicit private session password");
+        }
+
+        let missing: Vec<i64> = active_private_gids
+            .into_iter()
+            .filter(|gid| !self.session_passwords.contains_key(gid))
+            .collect();
+        for gid in missing {
+            match generate_session_password() {
+                Ok(generated) => {
+                    if let Err(err) = self.seal_and_store_session_password(gid, &generated) {
+                        tracing::warn!(gid, error = %err, "failed to store generated session password");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(gid, error = %err, "failed to generate private session password");
+                }
+            }
+        }
     }
 
     /// Builds a complete real-time [`LobbySnapshot`] of players and sessions.
@@ -1471,7 +1708,7 @@ impl LobbyManager {
                 connected_at_unix: peer.connected_at_unix,
             });
         }
-        let sessions = self.build_session_summaries(false);
+        let sessions = self.build_session_summaries(false, None);
         LobbySnapshot {
             online_players: self.online_count(),
             server_max_players: self.config.server_max_players,
@@ -1492,7 +1729,9 @@ impl LobbyManager {
         };
 
         let before = self.capture_session_state();
-        let (reply, notifications, migrations_started) = if frame.command == CMD_START_MATCHMAKING {
+        let (reply, notifications, migrations_started, explicit_pw) = if frame.command
+            == CMD_START_MATCHMAKING
+        {
             let req = parse_start_matchmaking_request(&frame.payload)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
             // One-shot preference: consumed immediately so in-game `Find new session`
@@ -1525,13 +1764,22 @@ impl LobbyManager {
                     peer_slot.and_then(|slot| self.pending_creation_options_by_slot.remove(&slot))
                 })
                 .unwrap_or_default();
-            let (msid, _gid, notes) = self
+            let (msid, gid, notes) = self
                 .game_manager
                 .start_matchmaking_with_options(caller_uid, req, pref, &options, now_secs)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
+            let explicit_pw = if pref == SessionJoinPreference::CreateNewPrivate {
+                options
+                    .session_password
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| (gid, p.to_owned()))
+            } else {
+                None
+            };
             let reply = build_start_matchmaking_reply(frame.seq, msid)
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
-            (Some(reply), notes, Vec::new())
+            (Some(reply), notes, Vec::new(), explicit_pw)
         } else {
             let outcome = self
                 .game_manager
@@ -1541,10 +1789,12 @@ impl LobbyManager {
                 outcome.reply,
                 outcome.notifications,
                 outcome.migrations_started,
+                None,
             )
         };
 
         self.refresh_player_sessions();
+        self.ensure_private_session_passwords(explicit_pw);
         let direct_notifications = self.deliver_to_peers(&notifications, Some(caller_uid));
         self.emit_session_diff(&before, now_secs);
         Ok(LobbyDispatchOutcome {
@@ -1764,7 +2014,11 @@ impl LobbyManager {
         direct
     }
 
-    fn build_session_summaries(&self, public_only: bool) -> Vec<SessionSummary> {
+    fn build_session_summaries(
+        &self,
+        public_only: bool,
+        requester_uid: Option<i64>,
+    ) -> Vec<SessionSummary> {
         let mut out = Vec::new();
         for game in self.game_manager.games() {
             let is_public = game.is_public();
@@ -1789,6 +2043,7 @@ impl LobbyManager {
                 && !game.migrated
                 && game.state.is_joinable()
                 && player_count < game.params.max_players;
+            let host_password = self.decrypt_session_password_for_host(game.gid, requester_uid);
             out.push(SessionSummary {
                 gid: game.gid,
                 name: game.params.game_name.clone(),
@@ -1801,6 +2056,7 @@ impl LobbyManager {
                 state: game.state,
                 migrated: game.migrated,
                 joinable,
+                host_password,
             });
         }
         out
@@ -1873,6 +2129,7 @@ impl LobbyManager {
             .map_err(|err| ServerError::Internal(err.to_string()))?;
 
         self.refresh_player_sessions();
+        self.ensure_private_session_passwords(None);
         self.deliver_to_peers(&notifications, None);
         self.emit_session_diff(&before, now_secs);
         if let Some(rec) = removed_record {

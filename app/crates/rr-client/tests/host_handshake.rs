@@ -431,8 +431,17 @@ async fn in_app_session_browser_lists_public_sessions_and_routes_join_preference
         SessionJoinPreference::JoinSession(gid_pub)
     );
 
-    let ack_priv = session
+    let priv_err = session
         .set_join_preference(WireSessionPreference::CreateNewPrivate)
+        .await;
+    assert!(priv_err.is_err());
+
+    let ack_priv = session
+        .set_join_preference_with_options(
+            WireSessionPreference::CreateNewPrivate,
+            Some("Club Night".to_owned()),
+            Some("secret-pass".to_owned()),
+        )
         .await?;
     assert_eq!(ack_priv, WireSessionPreference::CreateNewPrivate);
     assert_eq!(
@@ -749,6 +758,233 @@ async fn lobby_presence_transitions_to_in_game_without_double_count() -> TestRes
     assert_eq!(server.lobby().lock().await.online_count(), 0);
 
     client_node.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn private_session_password_auto_generates_enforces_and_transfers_on_host_migration()
+-> TestResult {
+    let tmp = TempDir::new("private-pw-migration")?;
+    let server = GameServerHandle::start(GameServerConfig::local_test(tmp.0.clone())).await?;
+    let host_cfg = HostConnectConfig {
+        bridge_ports: BridgePorts::ephemeral(),
+        ..HostConnectConfig::default()
+    };
+
+    let node_a = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+    let node_b = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+    let node_c = IrohNode::bind(IrohNodeConfig::local_loopback()).await?;
+
+    let id_a = ClientIdentity {
+        ea_account_id: Some("EA_A".to_owned()),
+        persona_id: Some(71_001),
+        display_name: "AliceHost".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec![],
+    };
+    let id_b = ClientIdentity {
+        ea_account_id: Some("EA_B".to_owned()),
+        persona_id: Some(71_002),
+        display_name: "BobNextHost".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec![],
+    };
+    let id_c = ClientIdentity {
+        ea_account_id: Some("EA_C".to_owned()),
+        persona_id: Some(71_003),
+        display_name: "CarolGuest".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec![],
+    };
+
+    let sess_a = ConnectedHostSession::connect_to_addr(
+        &node_a,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &id_a,
+        host_cfg,
+        None,
+    )
+    .await?;
+    let sess_b = ConnectedHostSession::connect_to_addr(
+        &node_b,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &id_b,
+        host_cfg,
+        None,
+    )
+    .await?;
+    let sess_c = ConnectedHostSession::connect_to_addr(
+        &node_c,
+        "Test Server".to_owned(),
+        server.endpoint_info(),
+        server.iroh_node().endpoint_addr(),
+        &id_c,
+        host_cfg,
+        None,
+    )
+    .await?;
+
+    // Alice opens a Blaze TLS connection and creates an in-game Private session without a password.
+    let bound_a = sess_a.bound_bridge_addrs().ok_or("missing bridge A")?;
+    let tcp_a = tokio::net::TcpStream::connect(bound_a.blaze_tcp).await?;
+    let (mut tls_a, _) =
+        rr_protocol::tls::connect_tls11_rc4_client(tcp_a, rr_protocol::tls::VER_SSL30).await?;
+    tls_a
+        .write_app_data(&login_frame(1, "tok-alice")?.encode()?)
+        .await?;
+    let _ = tls_a.read_app_data().await?;
+    tls_a
+        .write_app_data(
+            &create_game_frame(2, "Alice Private", "Private", 6, IpPairAddr::default())?.encode()?,
+        )
+        .await?;
+    let _ = tls_a.read_app_data().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // Alice (host) receives the auto-generated password; Bob (non-host) receives None.
+    let list_a = sess_a.refresh_sessions().await?;
+    assert_eq!(list_a.len(), 1);
+    let gid = list_a[0].gid;
+    let initial_pw = list_a[0]
+        .host_password
+        .clone()
+        .ok_or("host must see auto-generated password")?;
+    assert_eq!(initial_pw.len(), 8);
+    assert!(rr_api_types::validate_password(&initial_pw).is_ok());
+
+    // Advance Alice's private session to InGame so other players can join it.
+    let adv_payload = encode_tdf(&[
+        TdfField::int(tdf_tag(b"GID "), gid),
+        TdfField::int(tdf_tag(b"GSTA"), GameState::InGame.as_i64()),
+    ])?;
+    let adv_frame =
+        Fire2Frame::request(COMP_GAME_MANAGER, CMD_ADVANCE_GAME_STATE, 3, adv_payload);
+    tls_a.write_app_data(&adv_frame.encode()?).await?;
+    let _ = tls_a.read_app_data().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let list_b = sess_b.refresh_sessions().await?;
+    assert_eq!(list_b[0].host_password, None);
+
+    // Bob cannot join without a password or with a wrong password, and cannot change it.
+    assert!(
+        sess_b
+            .set_join_preference(WireSessionPreference::JoinSession { gid })
+            .await
+            .is_err()
+    );
+    assert!(
+        sess_b
+            .set_join_preference_with_options(
+                WireSessionPreference::JoinSession { gid },
+                None,
+                Some("WRONGPW".to_owned()),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        sess_b
+            .update_session_password(gid, "HACKED99".to_owned())
+            .await
+            .is_err()
+    );
+
+    // Bob joins with the correct auto-generated password and enters the session via Blaze.
+    let _ = sess_b
+        .set_join_preference_with_options(
+            WireSessionPreference::JoinSession { gid },
+            None,
+            Some(initial_pw.clone()),
+        )
+        .await?;
+
+    let bound_b = sess_b.bound_bridge_addrs().ok_or("missing bridge B")?;
+    let tcp_b = tokio::net::TcpStream::connect(bound_b.blaze_tcp).await?;
+    let (mut tls_b, _) =
+        rr_protocol::tls::connect_tls11_rc4_client(tcp_b, rr_protocol::tls::VER_SSL30).await?;
+    tls_b
+        .write_app_data(&login_frame(1, "tok-bob")?.encode()?)
+        .await?;
+    let _ = tls_b.read_app_data().await?;
+    let mm_payload = encode_tdf(&[
+        TdfField::int(tdf_tag(b"DUR "), 6000),
+        TdfField::string(tdf_tag(b"GNAM"), "BobNextHost"),
+        TdfField::int(tdf_tag(b"GSET"), 287),
+        TdfField::string(tdf_tag(b"GVER"), "1.0.0"),
+        TdfField::int(tdf_tag(b"MODE"), 3),
+        TdfField::int(tdf_tag(b"NTOP"), 0),
+        TdfField::int(tdf_tag(b"PMAX"), 6),
+        IpPairAddr::default().to_union_field(tdf_tag(b"PNET")),
+        TdfField::int(tdf_tag(b"PRES"), 1),
+        TdfField::int(tdf_tag(b"TID "), 65_535),
+        TdfField::int(tdf_tag(b"VOIP"), 0),
+    ])?;
+    let mm_frame = Fire2Frame::request(
+        COMP_GAME_MANAGER,
+        rr_protocol::gamemanager::CMD_START_MATCHMAKING,
+        2,
+        mm_payload,
+    );
+    tls_b.write_app_data(&mm_frame.encode()?).await?;
+    let _ = tls_b.read_app_data().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // Alice disconnects -> host migration transfers session host ownership to Bob!
+    drop(tls_a);
+    sess_a.disconnect().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let list_b_after = sess_b.refresh_sessions().await?;
+    assert_eq!(list_b_after.len(), 1);
+    assert_eq!(list_b_after[0].gid, gid, "Bob must inherit Alice's session");
+    assert_eq!(list_b_after[0].host_password.as_deref(), Some(initial_pw.as_str()));
+    assert_eq!(sess_c.refresh_sessions().await?[0].host_password, None);
+
+    // Bob (now host) rotates the password.
+    sess_b
+        .update_session_password(gid, "BOBNEW99".to_owned())
+        .await?;
+    assert_eq!(
+        sess_b.refresh_sessions().await?[0].host_password.as_deref(),
+        Some("BOBNEW99")
+    );
+
+    // Carol fails with old password, succeeds with new password.
+    assert!(
+        sess_c
+            .set_join_preference_with_options(
+                WireSessionPreference::JoinSession { gid },
+                None,
+                Some(initial_pw),
+            )
+            .await
+            .is_err()
+    );
+    let _ = sess_c
+        .set_join_preference_with_options(
+            WireSessionPreference::JoinSession { gid },
+            None,
+            Some("BOBNEW99".to_owned()),
+        )
+        .await?;
+
+    // Emptying the session removes its stored password secret.
+    drop(tls_b);
+    sess_b.disconnect().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!server.lobby().lock().await.is_session_password_protected(gid));
+
+    sess_c.disconnect().await;
+    node_a.close().await;
+    node_b.close().await;
+    node_c.close().await;
     server.shutdown().await;
     Ok(())
 }

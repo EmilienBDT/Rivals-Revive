@@ -97,6 +97,7 @@ fn sample_connected_snap() -> ConnectedServerSnapshot {
             max_players: 6,
             migrated: false,
             joinable: true,
+            host_password: None,
         }],
         hosts_redirect_active: true,
         hosts_warning: None,
@@ -163,9 +164,37 @@ fn join_refresh_buttons_enforce_five_second_cooldown_and_60s_auto_refresh() {
 }
 
 #[test]
-fn session_browser_supports_auto_existing_and_new_private_with_optional_password() {
+#[allow(clippy::too_many_lines)]
+fn session_browser_enforces_mandatory_private_passwords_and_host_controls() {
     let mut state = JoinState::from_config(&AppConfig::default());
-    let connected = state.apply(JoinMessage::ConnectionFinished(Ok(sample_connected_snap())), "");
+    let mut snap = sample_connected_snap();
+    snap.sessions.push(WireSessionSummary {
+        gid: 2002,
+        name: "Private Guest".to_owned(),
+        is_public: false,
+        host_uid: 99,
+        host_name: "OtherHost".to_owned(),
+        players: Vec::new(),
+        player_count: 1,
+        max_players: 6,
+        migrated: false,
+        joinable: true,
+        host_password: None,
+    });
+    snap.sessions.push(WireSessionSummary {
+        gid: 3003,
+        name: "Private Owned".to_owned(),
+        is_public: false,
+        host_uid: 10,
+        host_name: "EBONIGHTfr".to_owned(),
+        players: Vec::new(),
+        player_count: 1,
+        max_players: 6,
+        migrated: true,
+        joinable: true,
+        host_password: Some("CODE1234".to_owned()),
+    });
+    let connected = state.apply(JoinMessage::ConnectionFinished(Ok(snap)), "");
     assert_eq!(connected, vec![JoinEffect::SetTrayStatus(TrayStatus::Connected)]);
 
     // Session refresh enforces its own 5s cooldown.
@@ -178,27 +207,91 @@ fn session_browser_supports_auto_existing_and_new_private_with_optional_password
         Vec::<JoinEffect>::new()
     );
 
+    // Selecting NewPrivate without a valid password must NOT emit an RPC or launch the game.
     let _ = state.apply(JoinMessage::NewSessionNameChanged("Drift Night".to_owned()), "");
+    assert_eq!(
+        state.apply(JoinMessage::SelectSession(SessionSelection::NewPrivate), ""),
+        Vec::<JoinEffect>::new()
+    );
+    assert_eq!(
+        state.apply(JoinMessage::LaunchGameClicked, ""),
+        Vec::<JoinEffect>::new()
+    );
+    assert_eq!(
+        state.launch_feedback.as_deref(),
+        Some("Please enter a password to create a private session.")
+    );
+
+    // Entering a valid password allows ApplyPreferenceAndLaunch.
     let _ = state.apply(
-        JoinMessage::NewSessionPasswordChanged("opt-pass".to_owned()),
+        JoinMessage::NewSessionPasswordChanged("room-pass".to_owned()),
         "",
     );
     assert_eq!(
         state.apply(JoinMessage::CopyNewSessionPassword, ""),
-        vec![JoinEffect::CopyToClipboard("opt-pass".to_owned())]
+        vec![JoinEffect::CopyToClipboard("room-pass".to_owned())]
     );
     assert_eq!(state.copied_new_session_password_secs, COPY_FEEDBACK_SECS);
-
-    let pref_effects = state.apply(JoinMessage::SelectSession(SessionSelection::NewPrivate), "");
-    assert_eq!(
-        pref_effects,
-        vec![JoinEffect::ApplySessionPreference {
+    let launch_new_priv = state.apply(JoinMessage::LaunchGameClicked, "");
+    assert!(matches!(
+        launch_new_priv.as_slice(),
+        [JoinEffect::ApplyPreferenceAndLaunch {
             preference: WireSessionPreference::CreateNewPrivate,
-            session_name: Some("Drift Night".to_owned()),
-            session_password: Some("opt-pass".to_owned()),
-        }]
-    );
+            session_name: Some(name),
+            session_password: Some(pw),
+            ..
+        }] if name == "Drift Night" && pw.as_str() == "room-pass"
+    ));
 
+    // Selecting a private session as non-host blocks launch until a valid password is entered.
+    assert_eq!(
+        state.apply(JoinMessage::SelectSession(SessionSelection::Existing(2002)), ""),
+        Vec::<JoinEffect>::new()
+    );
+    assert_eq!(
+        state.apply(JoinMessage::LaunchGameClicked, ""),
+        Vec::<JoinEffect>::new()
+    );
+    assert_eq!(
+        state.launch_feedback.as_deref(),
+        Some("Please enter the session password.")
+    );
+    let _ = state.apply(
+        JoinMessage::JoinSessionPasswordChanged("guest-pass".to_owned()),
+        "",
+    );
+    let launch_existing_priv = state.apply(JoinMessage::LaunchGameClicked, "");
+    assert!(matches!(
+        launch_existing_priv.as_slice(),
+        [JoinEffect::ApplyPreferenceAndLaunch {
+            preference: WireSessionPreference::JoinSession { gid: 2002 },
+            session_name: None,
+            session_password: Some(pw),
+            ..
+        }] if pw.as_str() == "guest-pass"
+    ));
+
+    // Current host (even after migration) can copy and change the session password.
+    assert_eq!(
+        state.apply(JoinMessage::CopyHostSessionPassword(3003), ""),
+        vec![JoinEffect::CopyToClipboard("CODE1234".to_owned())]
+    );
+    let _ = state.apply(JoinMessage::StartEditHostSessionPassword(3003), "");
+    let _ = state.apply(
+        JoinMessage::EditHostSessionPasswordChanged("NEWCODE9".to_owned()),
+        "",
+    );
+    let save_effects = state.apply(JoinMessage::SaveHostSessionPassword(3003), "");
+    assert!(matches!(
+        save_effects.as_slice(),
+        [JoinEffect::UpdateSessionPassword { gid: 3003, new_password }] if new_password.as_str() == "NEWCODE9"
+    ));
+    let done = state.apply(JoinMessage::HostSessionPasswordUpdated(Ok(3003)), "");
+    assert_eq!(done, vec![JoinEffect::RefreshSessions]);
+    assert_eq!(state.editing_host_password_gid, None);
+    assert!(!state.updating_host_password);
+
+    // Public session selection still emits ApplySessionPreference immediately.
     let existing_effects =
         state.apply(JoinMessage::SelectSession(SessionSelection::Existing(1001)), "");
     assert_eq!(

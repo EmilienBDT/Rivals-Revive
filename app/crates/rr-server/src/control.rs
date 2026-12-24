@@ -78,7 +78,7 @@ async fn dispatch_request(
         ControlRequest::Handshake(payload) => {
             handle_handshake(server_name, lobby, counters_cb, ctx, payload).await
         }
-        ControlRequest::ListSessions => handle_list_sessions(lobby).await,
+        ControlRequest::ListSessions => handle_list_sessions(lobby, ctx.peer_slot).await,
         ControlRequest::SetJoinPreference {
             persona_id,
             preference,
@@ -99,6 +99,14 @@ async fn dispatch_request(
             persona_id,
             avatar_base64,
         } => handle_update_avatar(lobby, ctx.peer_slot, persona_id, avatar_base64).await,
+        ControlRequest::UpdateSessionPassword {
+            gid,
+            persona_id,
+            new_password,
+        } => {
+            handle_update_session_password(lobby, ctx.peer_slot, persona_id, gid, new_password)
+                .await
+        }
     }
 }
 
@@ -186,7 +194,10 @@ async fn handle_handshake(
     }
 }
 
-async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOutcome {
+async fn handle_list_sessions(
+    lobby: &Arc<Mutex<LobbyManager>>,
+    peer_slot: u16,
+) -> ControlRpcOutcome {
     let (online_players, max_players, active_sessions, players, sessions) = {
         let mgr = lobby.lock().await;
         (
@@ -194,7 +205,7 @@ async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOut
             mgr.server_max_players(),
             mgr.active_session_count(),
             mgr.list_online_players(),
-            mgr.list_all_sessions(),
+            mgr.list_all_sessions_for_peer(peer_slot),
         )
     };
     encode_reply(&ControlResponse::SessionsList {
@@ -218,16 +229,36 @@ async fn handle_set_preference(
         session_name,
         session_password,
     };
-    let ok = lobby
+    let result = lobby
         .lock()
         .await
-        .set_join_preference_with_options_for_peer(
+        .set_join_preference_validated_for_peer(
             peer_slot,
             persona_id,
             wire_pref_to_protocol(preference),
             options,
         );
-    encode_reply(&ControlResponse::JoinPreferenceAck { ok, preference })
+    match result {
+        Ok(ok) => encode_reply(&ControlResponse::JoinPreferenceAck { ok, preference }),
+        Err(message) => encode_reply(&ControlResponse::Error { message }),
+    }
+}
+
+async fn handle_update_session_password(
+    lobby: &Arc<Mutex<LobbyManager>>,
+    peer_slot: u16,
+    persona_id: Option<i64>,
+    gid: i64,
+    new_password: String,
+) -> ControlRpcOutcome {
+    let result = lobby
+        .lock()
+        .await
+        .update_private_session_password_for_peer(peer_slot, persona_id, gid, &new_password);
+    match result {
+        Ok(()) => encode_reply(&ControlResponse::SessionPasswordUpdated { gid, ok: true }),
+        Err(message) => encode_reply(&ControlResponse::Error { message }),
+    }
 }
 
 async fn handle_update_avatar(
@@ -282,6 +313,7 @@ pub fn session_summary_to_wire(summary: &SessionSummary) -> WireSessionSummary {
         max_players: summary.max_players,
         migrated: summary.migrated,
         joinable: summary.joinable,
+        host_password: summary.host_password.clone(),
     }
 }
 

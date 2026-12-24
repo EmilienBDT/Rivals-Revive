@@ -205,6 +205,7 @@ fn build_client_identity(state: &AppState) -> ClientIdentity {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_join_effect(state: &AppState, effect: JoinEffect) -> Task<Message> {
     match effect {
         JoinEffect::FetchPublicDirectory { worker_base_url } => Task::perform(
@@ -273,6 +274,32 @@ fn run_join_effect(state: &AppState, effect: JoinEffect) -> Task<Message> {
                     .await
             },
             |res| Message::Join(JoinMessage::PreferenceApplied(res)),
+        ),
+        JoinEffect::ApplyPreferenceAndLaunch {
+            preference,
+            session_name,
+            session_password,
+            launch_options,
+        } => Task::perform(
+            async move {
+                global_join_runtime()
+                    .apply_preference_and_launch(
+                        preference,
+                        session_name,
+                        session_password,
+                        launch_options,
+                    )
+                    .await
+            },
+            |res| Message::Join(JoinMessage::LaunchFinished(res)),
+        ),
+        JoinEffect::UpdateSessionPassword { gid, new_password } => Task::perform(
+            async move {
+                global_join_runtime()
+                    .update_session_password(gid, new_password)
+                    .await
+            },
+            |res| Message::Join(JoinMessage::HostSessionPasswordUpdated(res)),
         ),
         JoinEffect::LaunchGame(options) => Task::perform(
             async move { global_join_runtime().launch_game(options).await },
