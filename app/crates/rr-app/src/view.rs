@@ -4,6 +4,7 @@ use iced::widget::{button, column, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Length};
 use rr_core::FluentArg;
 
+use crate::selectable_text::selectable_text;
 use crate::state::{AppState, Message, Tab, UpdateBanner};
 
 /// Renders the complete shell view: centered tab bar, optional update banner, and active tab.
@@ -64,7 +65,7 @@ fn update_banner_view<'a>(
     );
     container(
         row![
-            text(msg).width(Length::Fill),
+            selectable_text(msg).width(Length::Fill),
             button(text(state.i18n.t("action-close"))).on_press(Message::DismissUpdateBanner),
         ]
         .spacing(12)

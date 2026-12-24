@@ -226,8 +226,8 @@ pub enum HandshakeAdmission {
         max_players: u16,
         /// Number of active `AllDrive` sessions.
         active_sessions: u16,
-        /// Active public sessions visible in the in-app session browser.
-        public_sessions: Vec<SessionSummary>,
+        /// Active sessions visible in the in-app session browser (public and private).
+        sessions: Vec<SessionSummary>,
         /// All currently connected players (lobby and in-game).
         players: Vec<WireOnlinePlayer>,
     },
@@ -629,7 +629,7 @@ impl LobbyManager {
             online_players: self.online_count(),
             max_players: self.config.server_max_players,
             active_sessions: self.active_session_count(),
-            public_sessions: self.list_public_sessions(),
+            sessions: self.list_all_sessions(),
             players: self.list_online_players(),
         }
     }
@@ -1438,6 +1438,12 @@ impl LobbyManager {
         self.build_session_summaries(true)
     }
 
+    /// Lists all active sessions (public and private) for the in-app session browser.
+    #[must_use]
+    pub fn list_all_sessions(&self) -> Vec<SessionSummary> {
+        self.build_session_summaries(false)
+    }
+
     /// Builds a complete real-time [`LobbySnapshot`] of players and sessions.
     #[must_use]
     pub fn snapshot(&self) -> LobbySnapshot {
@@ -1779,8 +1785,7 @@ impl LobbyManager {
             players.sort_by_key(|p| p.slot);
             let player_count = players.len();
             let host_online = self.online_players.contains_key(&game.host_uid);
-            let joinable = is_public
-                && host_online
+            let joinable = host_online
                 && !game.migrated
                 && game.state.is_joinable()
                 && player_count < game.params.max_players;

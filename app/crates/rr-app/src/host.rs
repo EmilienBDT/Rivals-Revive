@@ -239,6 +239,11 @@ pub enum HostEffect {
     OpenLogsFolder,
     /// Update the system tray status tooltip.
     SetTrayStatus(TrayStatus),
+    /// Automatically connect the local Join client to the newly started hosted server.
+    AutoJoinHostedServer {
+        /// Display name of the hosted server.
+        server_name: String,
+    },
 }
 
 /// Pure Elm state backing the Host tab.
@@ -358,9 +363,9 @@ impl HostState {
         matches!(self.phase, StartupPhase::Running)
     }
 
-    /// Returns `true` while startup or shutdown transitions are in flight.
+    /// Returns `true` while startup transitions are in flight (excluding shutdown).
     #[must_use]
-    pub const fn is_transitioning(&self) -> bool {
+    pub const fn is_starting(&self) -> bool {
         matches!(
             self.phase,
             StartupPhase::CheckingPorts
@@ -368,8 +373,19 @@ impl HostState {
                 | StartupPhase::StartingIroh
                 | StartupPhase::BindingListeners
                 | StartupPhase::RegisteringWorker
-                | StartupPhase::Stopping
         )
+    }
+
+    /// Returns `true` while graceful shutdown is in flight.
+    #[must_use]
+    pub const fn is_stopping(&self) -> bool {
+        matches!(self.phase, StartupPhase::Stopping)
+    }
+
+    /// Returns `true` while startup or shutdown transitions are in flight.
+    #[must_use]
+    pub const fn is_transitioning(&self) -> bool {
+        self.is_starting() || self.is_stopping()
     }
 
     /// Returns `true` when the 1-second timer subscription should stay active.
@@ -470,7 +486,6 @@ impl HostState {
             HostMessage::ConfirmStop => {
                 self.confirm_stop_open = false;
                 self.phase = StartupPhase::Stopping;
-                self.status_badge = ServerStatusBadge::Starting;
                 vec![HostEffect::StopServer]
             }
             HostMessage::RefreshPingClicked => self.handle_refresh_ping(),
@@ -634,6 +649,10 @@ impl HostState {
         }
 
         let password = if self.visibility == ServerVisibility::Private {
+            if self.password.trim().is_empty() {
+                self.set_config_error("Please enter a password to start the server.".to_owned());
+                return Vec::new();
+            }
             if let Err(err) = validate_password(self.password.as_str()) {
                 self.set_config_error(format!("Invalid server password: {err}"));
                 return Vec::new();
@@ -676,7 +695,12 @@ impl HostState {
                 self.error = None;
                 self.stopped_notice_secs = 0;
                 self.apply_snapshot(snapshot);
-                vec![HostEffect::SetTrayStatus(TrayStatus::Hosting)]
+                vec![
+                    HostEffect::SetTrayStatus(TrayStatus::Hosting),
+                    HostEffect::AutoJoinHostedServer {
+                        server_name: self.server_name.trim().to_owned(),
+                    },
+                ]
             }
             Err(banner) => {
                 self.phase = StartupPhase::Error;
@@ -737,6 +761,7 @@ pub const fn default_server_name(visibility: ServerVisibility) -> &'static str {
 }
 
 struct ActiveHost {
+    server_name: String,
     handle: GameServerHandle,
     progress_rx: watch::Receiver<LifecycleSnapshot>,
 }
@@ -774,6 +799,12 @@ impl HostRuntime {
             server_name: req.server_name.clone(),
             max_players: req.max_players,
             data_root: Some(paths.root().to_path_buf()),
+            // Bind the embedded host listeners on internal ephemeral ports so the local
+            // ClientLoopbackBridge can always bind the standard game ports (`42127/14219/17502/17503/3659`)
+            // without colliding (`os error 10048`) when joining this server or another server.
+            ports: rr_server::ServerPorts::ephemeral(),
+            advertised_ports: Some(rr_server::ServerPorts::default()),
+            check_ports_before_bind: false,
             ..GameServerConfig::default()
         };
         if !req.worker_base_url.trim().is_empty() {
@@ -799,6 +830,7 @@ impl HostRuntime {
         &self,
         config: GameServerConfig,
     ) -> Result<HostRuntimeSnapshot, HostErrorBanner> {
+        let server_name = config.server_name.clone();
         let (progress_tx, progress_rx) = watch::channel(LifecycleSnapshot::default());
         let handle = GameServerHandle::start_with_progress(config, progress_tx)
             .await
@@ -817,10 +849,24 @@ impl HostRuntime {
         let snapshot = capture_snapshot(&handle).await;
         let mut guard = self.active.lock().await;
         *guard = Some(ActiveHost {
+            server_name,
             handle,
             progress_rx,
         });
         Ok(snapshot)
+    }
+
+    /// Returns the active local server's `(name, endpoint_info, endpoint_addr)` when running.
+    pub async fn active_local_endpoint(
+        &self,
+    ) -> Option<(String, rr_api_types::IrohEndpointInfo, rr_network::EndpointAddr)> {
+        let guard = self.active.lock().await;
+        let host = guard.as_ref()?;
+        Some((
+            host.server_name.clone(),
+            host.handle.endpoint_info(),
+            host.handle.iroh_node().endpoint_addr(),
+        ))
     }
 
     /// Gracefully stops the active server, if running.

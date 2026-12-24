@@ -12,7 +12,7 @@ use rr_core::{
 use rr_system::{SystemTheme, UpdateCheckMode, UpdateCheckOutcome};
 
 use crate::host::{HostEffect, HostMessage, HostState};
-use crate::join::{JoinEffect, JoinMessage, JoinState};
+use crate::join::{JoinConnectionStatus, JoinEffect, JoinMessage, JoinState};
 use crate::settings::{SettingsEffect, SettingsMessage, SettingsState};
 use crate::tray::{TrayCommand, TrayStatus};
 
@@ -258,6 +258,17 @@ impl AppState {
                 let effects = self.host.apply(host_msg, &worker_url);
                 self.process_host_effects(effects)
             }
+            Message::Join(JoinMessage::JoinLocalHostClicked) => {
+                if !self.host.is_running() {
+                    return Vec::new();
+                }
+                let server_name = self.host.server_name.trim().to_owned();
+                self.join.connection = JoinConnectionStatus::Connecting(server_name.clone());
+                self.join.launch_feedback = None;
+                vec![ShellEffect::Join(JoinEffect::ConnectLocalHost {
+                    server_name,
+                })]
+            }
             Message::Join(join_msg) => {
                 let worker_url = self.config.worker.base_url.clone();
                 let effects = self.join.apply(join_msg, &worker_url);
@@ -300,8 +311,27 @@ impl AppState {
                     self.persist_config();
                 }
                 HostEffect::SetTrayStatus(status) => {
-                    self.tray_status = status;
-                    out.push(ShellEffect::UpdateTrayTooltip(status));
+                    let effective = if status == TrayStatus::Idle && self.join.is_connected() {
+                        match &self.join.connection {
+                            JoinConnectionStatus::Connected(snap) if snap.is_local_host => {
+                                out.push(ShellEffect::Join(JoinEffect::Disconnect));
+                                TrayStatus::Idle
+                            }
+                            JoinConnectionStatus::Connected(_) => TrayStatus::Connected,
+                            _ => TrayStatus::Idle,
+                        }
+                    } else {
+                        status
+                    };
+                    self.tray_status = effective;
+                    out.push(ShellEffect::UpdateTrayTooltip(effective));
+                }
+                HostEffect::AutoJoinHostedServer { server_name } => {
+                    self.join.connection = JoinConnectionStatus::Connecting(server_name.clone());
+                    self.join.launch_feedback = None;
+                    out.push(ShellEffect::Join(JoinEffect::ConnectLocalHost {
+                        server_name,
+                    }));
                 }
                 other => out.push(ShellEffect::Host(other)),
             }
@@ -318,8 +348,13 @@ impl AppState {
                     self.persist_config();
                 }
                 JoinEffect::SetTrayStatus(status) => {
-                    self.tray_status = status;
-                    out.push(ShellEffect::UpdateTrayTooltip(status));
+                    let effective = if status == TrayStatus::Idle && self.host.is_running() {
+                        TrayStatus::Hosting
+                    } else {
+                        status
+                    };
+                    self.tray_status = effective;
+                    out.push(ShellEffect::UpdateTrayTooltip(effective));
                 }
                 other => out.push(ShellEffect::Join(other)),
             }

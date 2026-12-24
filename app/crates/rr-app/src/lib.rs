@@ -6,6 +6,7 @@ pub mod events;
 pub mod host;
 pub mod icons;
 pub mod join;
+pub mod selectable_text;
 pub mod settings;
 pub mod state;
 pub mod tray;
@@ -234,6 +235,25 @@ fn run_join_effect(state: &AppState, effect: JoinEffect) -> Task<Message> {
                 |res| Message::Join(JoinMessage::ConnectionFinished(res)),
             )
         }
+        JoinEffect::ConnectLocalHost { server_name } => {
+            let identity = build_client_identity(state);
+            let paths = state.paths.clone();
+            Task::perform(
+                async move {
+                    let Some((hosted_name, info, addr)) =
+                        global_host_runtime().active_local_endpoint().await
+                    else {
+                        return Err(crate::join::JoinConnectFailure::Error(format!(
+                            "Hosted server \"{server_name}\" is no longer running."
+                        )));
+                    };
+                    global_join_runtime()
+                        .connect_local_host(hosted_name, info, addr, identity, paths)
+                        .await
+                },
+                |res| Message::Join(JoinMessage::ConnectionFinished(res)),
+            )
+        }
         JoinEffect::Disconnect => Task::perform(
             async { global_join_runtime().disconnect().await },
             |()| Message::Join(JoinMessage::Disconnected),
@@ -416,7 +436,9 @@ fn run_host_effect(state: &AppState, effect: HostEffect) -> Task<Message> {
             open_folder_best_effort(&state.paths.logs_dir());
             Task::none()
         }
-        HostEffect::PersistHostConfig { .. } | HostEffect::SetTrayStatus(_) => Task::none(),
+        HostEffect::PersistHostConfig { .. }
+        | HostEffect::SetTrayStatus(_)
+        | HostEffect::AutoJoinHostedServer { .. } => Task::none(),
     }
 }
 

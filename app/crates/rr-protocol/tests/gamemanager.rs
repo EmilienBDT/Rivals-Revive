@@ -514,7 +514,7 @@ fn matchmaking_session_join_preferences_support_browser_selection_and_creation()
     assert!(!engine.game(gid_prv).unwrap().is_public());
     engine.set_game_state(gid_prv, GameState::InGame);
 
-    // JoinSession targeting a private or unknown session falls back to Auto (gid1).
+    // JoinSession explicitly targeting a private session succeeds from the session browser.
     let (_, chosen5, _) = engine
         .start_matchmaking_with_preference(
             500,
@@ -523,7 +523,19 @@ fn matchmaking_session_join_preferences_support_browser_selection_and_creation()
             1_004,
         )
         .unwrap();
-    assert_eq!(chosen5, gid1);
+    assert_eq!(chosen5, gid_prv);
+
+    // JoinSession targeting an unknown session falls back to Auto (gid1, public only).
+    engine.register_player(600, "P6", test_addr(6));
+    let (_, chosen6, _) = engine
+        .start_matchmaking_with_preference(
+            600,
+            parsed_mm(6, "P6", 6, test_addr(6), &[]).unwrap(),
+            SessionJoinPreference::JoinSession(999_999),
+            1_005,
+        )
+        .unwrap();
+    assert_eq!(chosen6, gid1);
 }
 
 #[test]

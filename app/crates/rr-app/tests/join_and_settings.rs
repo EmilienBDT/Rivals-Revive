@@ -75,6 +75,7 @@ fn sample_listing(id: &str, name: &str, official: bool) -> PublicServerListing {
 fn sample_connected_snap() -> ConnectedServerSnapshot {
     ConnectedServerSnapshot {
         server_name: "Rivals Revive Official EU".to_owned(),
+        is_local_host: false,
         local_peer_slot: 1,
         online_players: 1,
         max_players: 0,

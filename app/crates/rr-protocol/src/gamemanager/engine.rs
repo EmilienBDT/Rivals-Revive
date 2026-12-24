@@ -410,11 +410,13 @@ impl GameManagerEngine {
         let chosen_gid = match preference {
             SessionJoinPreference::Auto => self.find_public_game(requester_uid, &avoid, now_secs),
             SessionJoinPreference::JoinSession(target_gid) => {
-                if self
-                    .games
-                    .get(&target_gid)
-                    .is_some_and(|g| self.is_joinable_game(g, requester_uid, now_secs, false))
-                {
+                if self.games.get(&target_gid).is_some_and(|g| {
+                    !g.players.contains_key(&requester_uid)
+                        && (self.config.join_migrated_games || !g.migrated)
+                        && self.players.get(&g.host_uid).is_some_and(|h| h.online)
+                        && g.state.is_joinable()
+                        && g.players.len() < g.params.max_players
+                }) {
                     Some(target_gid)
                 } else {
                     self.find_public_game(requester_uid, &avoid, now_secs)

@@ -5,6 +5,7 @@ use iced::{Alignment, Element, Length};
 use rr_core::{CloseBehavior, FluentArg, ThemePreference};
 
 use crate::join::format_local_datetime_hm;
+use crate::selectable_text::selectable_text;
 use crate::settings::SettingsMessage;
 use crate::state::{AppState, Message};
 
@@ -22,8 +23,8 @@ pub fn view_settings(state: &AppState) -> Element<'_, Message> {
         rule::horizontal(1),
         view_customization_section(state),
         rule::horizontal(1),
-        text("Info & Data Security").size(16),
-        text(format!("{name} v{version} · Author: {author} · License: {license}")),
+        selectable_text("Info & Data Security").size(16),
+        selectable_text(format!("{name} v{version} · Author: {author} · License: {license}")),
         row![
             button(text("Report a Bug"))
                 .on_press(Message::Settings(SettingsMessage::ReportBugClicked)),
@@ -31,20 +32,20 @@ pub fn view_settings(state: &AppState) -> Element<'_, Message> {
                 .on_press(Message::Settings(SettingsMessage::OpenLogsFolder)),
         ]
         .spacing(8),
-        text(state.i18n.t_args(
+        selectable_text(state.i18n.t_args(
             "settings-info-logs-location",
             &[("path", FluentArg::from(logs_path))]
         )),
-        text(state.i18n.t("settings-info-security-body")),
+        selectable_text(state.i18n.t("settings-info-security-body")),
     ]
     .spacing(10);
 
     if let Some(feedback) = &state.settings.bug_report_feedback {
-        root = root.push(text(feedback));
+        root = root.push(selectable_text(feedback));
     }
     if let Some(err) = &state.last_shell_error {
         root = root.push(rule::horizontal(1));
-        root = root.push(text(err));
+        root = root.push(selectable_text(err));
     }
 
     root.into()
@@ -60,15 +61,15 @@ fn view_profile_section(state: &AppState) -> Element<'_, Message> {
     } else {
         let name = settings.effective_display_name();
         let initials: String = name.chars().take(2).collect::<String>().to_ascii_uppercase();
-        text(format!("({initials})")).size(18).into()
+        selectable_text(format!("({initials})")).size(18).into()
     };
 
     let mut section = column![
-        text("Profile").size(16),
+        selectable_text("Profile").size(16),
         row![
             avatar,
             column![
-                text("Nickname (independent from EA)"),
+                selectable_text("Nickname (independent from EA)"),
                 text_input("", &settings.nickname_input)
                     .on_input(|val| Message::Settings(SettingsMessage::NicknameChanged(val)))
                     .on_submit(Message::Settings(SettingsMessage::SaveNickname)),
@@ -90,7 +91,7 @@ fn view_profile_section(state: &AppState) -> Element<'_, Message> {
     .spacing(8);
 
     if let Some(feedback) = &settings.avatar_feedback {
-        section = section.push(text(feedback));
+        section = section.push(selectable_text(feedback));
     }
 
     section.into()
@@ -102,14 +103,14 @@ fn view_updates_section<'a>(state: &'a AppState, locale: &'a str) -> Element<'a,
         |ts| format_local_datetime_hm(ts, locale),
     );
     let mut col = column![
-        text("Updates").size(16),
+        selectable_text("Updates").size(16),
         checkbox(state.settings.auto_check)
             .label("Automatic update checks (notify once per version)")
             .on_toggle(|enabled| Message::Settings(SettingsMessage::ToggleAutoCheck(enabled))),
         row![
             button(text("Check Now"))
                 .on_press_maybe((!state.checking_updates).then_some(Message::CheckUpdatesManual)),
-            text(format!("Last checked: {last_checked}")),
+            selectable_text(format!("Last checked: {last_checked}")),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -117,22 +118,22 @@ fn view_updates_section<'a>(state: &'a AppState, locale: &'a str) -> Element<'a,
     .spacing(8);
 
     if let Some(status_text) = &state.update_status_text {
-        col = col.push(text(status_text));
+        col = col.push(selectable_text(status_text));
     }
     col.into()
 }
 
 fn view_customization_section(state: &AppState) -> Element<'_, Message> {
     column![
-        text("Customization").size(16),
-        text(state.i18n.t("settings-theme-label")),
+        selectable_text("Customization").size(16),
+        selectable_text(state.i18n.t("settings-theme-label")),
         row![
             theme_button(state, ThemePreference::System, "settings-theme-system"),
             theme_button(state, ThemePreference::Light, "settings-theme-light"),
             theme_button(state, ThemePreference::Dark, "settings-theme-dark"),
         ]
         .spacing(8),
-        text(state.i18n.t("settings-close-behavior-label")),
+        selectable_text(state.i18n.t("settings-close-behavior-label")),
         row![
             close_button(
                 state,

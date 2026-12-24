@@ -400,12 +400,24 @@ async fn in_app_session_browser_lists_public_sessions_and_routes_join_preference
     .await?;
 
     let listed = session.refresh_sessions().await?;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].gid, gid_pub);
-    assert_eq!(listed[0].name, "Public Redview");
-    assert_eq!(listed[0].player_count, 1);
-    assert_eq!(listed[0].max_players, 6);
-    assert!(listed[0].joinable);
+    assert_eq!(listed.len(), 2);
+    let listed_pub = listed
+        .iter()
+        .find(|s| s.is_public)
+        .ok_or("expected public session in browser")?;
+    let listed_priv = listed
+        .iter()
+        .find(|s| !s.is_public)
+        .ok_or("expected private session in browser")?;
+    assert_eq!(listed_pub.gid, gid_pub);
+    assert_eq!(listed_pub.name, "Public Redview");
+    assert_eq!(listed_pub.player_count, 1);
+    assert_eq!(listed_pub.max_players, 6);
+    assert!(listed_pub.joinable);
+    assert_eq!(listed_priv.name, "Private Friends");
+    assert!(!listed_priv.is_public);
+    assert_eq!(listed_priv.player_count, 1);
+    assert_eq!(listed_priv.max_players, 6);
 
     let ack_join = session
         .set_join_preference(WireSessionPreference::JoinSession { gid: gid_pub })

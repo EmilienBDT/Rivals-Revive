@@ -7,6 +7,7 @@ use rr_core::FluentArg;
 use rr_server::{ServerStatusBadge, UserRemediation, format_uptime};
 
 use crate::host::{ConsoleLevelFilter, HostMessage, HostState, PendingBanTarget};
+use crate::selectable_text::selectable_text;
 use crate::state::{AppState, Message};
 
 /// Renders the complete Host tab.
@@ -48,7 +49,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
 
     let name_input = text_input("", &host.server_name);
     let name_field = column![
-        text(state.i18n.t("host-server-name-label")),
+        selectable_text(state.i18n.t("host-server-name-label")),
         if locked {
             name_input
         } else {
@@ -60,7 +61,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
 
     let max_input = text_input("0", &host.max_players_input);
     let max_field = column![
-        text("Max Players (0 = Unlimited)"),
+        selectable_text("Max Players (0 = Unlimited)"),
         if locked {
             max_input
         } else {
@@ -71,7 +72,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
     .width(Length::FillPortion(1));
 
     let mut section = column![
-        row![text("Server Configuration").size(16).width(Length::Fill), visibility_row]
+        row![selectable_text("Server Configuration").size(16).width(Length::Fill), visibility_row]
             .spacing(8)
             .align_y(Alignment::Center),
         row![name_field, max_field].spacing(10),
@@ -91,7 +92,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
         };
         section = section.push(
             column![
-                text("Password"),
+                selectable_text("Password"),
                 row![
                     pwd_input.width(Length::Fill),
                     button(text(eye_label)).on_press(Message::Host(HostMessage::ToggleShowPassword)),
@@ -115,7 +116,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
         section = section.push(
             container(
                 row![
-                    text(state.i18n.t("host-stop-confirm")).width(Length::Fill),
+                    selectable_text(state.i18n.t("host-stop-confirm")).width(Length::Fill),
                     button(text(state.i18n.t("label-no")))
                         .on_press(Message::Host(HostMessage::CancelStop)),
                     button(text("Stop")).on_press(Message::Host(HostMessage::ConfirmStop)),
@@ -132,7 +133,7 @@ fn view_server_config<'a>(state: &'a AppState, host: &'a HostState) -> Element<'
     }
 
     if let Some(note) = &host.remediation_feedback {
-        section = section.push(text(note));
+        section = section.push(selectable_text(note));
     }
 
     section.into()
@@ -164,20 +165,21 @@ fn build_action_row<'a>(state: &'a AppState, host: &'a HostState) -> Element<'a,
         let ping_text = host
             .latest_ping_ms
             .map_or_else(|| "--".to_owned(), |ms| format!("{ms} ms"));
-        actions = actions.push(text(format!(
+        actions = actions.push(selectable_text(format!(
             "{status_label} · Uptime {} · Ping {ping_text}",
             format_uptime(host.uptime_secs)
         )));
-    } else if host.is_transitioning() {
+    } else if host.is_stopping() {
         actions = actions.push(button(text(state.i18n.t("host-stopping-button"))));
-        actions = actions.push(text(state.i18n.t("host-status-starting")));
+    } else if host.is_starting() {
+        actions = actions.push(button(text(state.i18n.t("host-status-starting"))));
     } else {
         actions = actions.push(
             button(text(state.i18n.t("host-start-button")))
                 .on_press(Message::Host(HostMessage::StartClicked)),
         );
         if host.stopped_notice_secs > 0 {
-            actions = actions.push(text(state.i18n.t("host-status-stopped")));
+            actions = actions.push(selectable_text(state.i18n.t("host-status-stopped")));
         }
     }
 
@@ -221,8 +223,12 @@ fn view_error_box<'a>(
     };
 
     container(
-        column![text(&err.summary), text(detail_note), buttons]
-            .spacing(6),
+        column![
+            selectable_text(&err.summary),
+            selectable_text(detail_note),
+            buttons
+        ]
+        .spacing(6),
     )
     .width(Length::Fill)
     .padding(8)
@@ -242,8 +248,8 @@ fn view_activity_and_sessions<'a>(
     let mut section = column![
         row![
             column![
-                text("Activity & Sessions").size(16),
-                text(format!(
+                selectable_text("Activity & Sessions").size(16),
+                selectable_text(format!(
                     "{} online · {} sessions",
                     host.online_players, host.active_sessions
                 )),
@@ -264,7 +270,7 @@ fn view_activity_and_sessions<'a>(
         section = section.push(
             container(
                 row![
-                    text(prompt).width(Length::Fill),
+                    selectable_text(prompt).width(Length::Fill),
                     button(text(state.i18n.t("label-no")))
                         .on_press(Message::Host(HostMessage::CancelBan)),
                     button(text(state.i18n.t("host-action-ban")))
@@ -278,13 +284,13 @@ fn view_activity_and_sessions<'a>(
     }
 
     if host.sessions.is_empty() {
-        section = section.push(text("No active sessions."));
+        section = section.push(selectable_text("No active sessions."));
     } else {
         for session in &host.sessions {
             let mut card = column![
                 row![
-                    text(format!("{} #{}", session.name, session.gid)).width(Length::Fill),
-                    text(format!("{}/{}", session.player_count, session.max_players)),
+                    selectable_text(format!("{} #{}", session.name, session.gid)).width(Length::Fill),
+                    selectable_text(format!("{}/{}", session.player_count, session.max_players)),
                 ]
                 .spacing(8),
             ]
@@ -300,8 +306,8 @@ fn view_activity_and_sessions<'a>(
                 };
                 card = card.push(
                     row![
-                        text(format!("({initials})")),
-                        text(format!("{}{host_tag}", player.display_name)).width(Length::Fill),
+                        selectable_text(format!("({initials})")),
+                        selectable_text(format!("{}{host_tag}", player.display_name)).width(Length::Fill),
                         button(text(state.i18n.t("host-action-kick")))
                             .on_press(Message::Host(HostMessage::KickPlayer(player.uid))),
                         button(text(state.i18n.t("host-action-ban")))
@@ -321,10 +327,10 @@ fn view_activity_and_sessions<'a>(
     }
 
     if !host.activity.is_empty() {
-        section = section.push(text("Recent Activity").size(14));
+        section = section.push(selectable_text("Recent Activity").size(14));
         for event in host.activity.iter().rev().take(8) {
             let (_level, line) = event.to_console_line();
-            section = section.push(text(line));
+            section = section.push(selectable_text(line));
         }
     }
 
@@ -332,14 +338,14 @@ fn view_activity_and_sessions<'a>(
 }
 
 fn view_banlist<'a>(state: &'a AppState, host: &'a HostState) -> Element<'a, Message> {
-    let mut col = column![text(state.i18n.t("host-banlist-title")).size(14)].spacing(6);
+    let mut col = column![selectable_text(state.i18n.t("host-banlist-title")).size(14)].spacing(6);
     if host.bans.is_empty() {
-        col = col.push(text(state.i18n.t("host-banlist-empty")));
+        col = col.push(selectable_text(state.i18n.t("host-banlist-empty")));
     } else {
         for ban in &host.bans {
             col = col.push(
                 row![
-                    text(format!("{} [{}]", ban.last_display_name, ban.ea_account_id))
+                    selectable_text(format!("{} [{}]", ban.last_display_name, ban.ea_account_id))
                         .width(Length::Fill),
                     button(text(state.i18n.t("host-action-unban"))).on_press(Message::Host(
                         HostMessage::UnbanAccount(ban.ea_account_id.clone())
@@ -357,7 +363,7 @@ fn view_console_section(host: &HostState) -> Element<'_, Message> {
     let toggle_label = if host.show_console { "Hide" } else { "Show" };
     let mut section = column![
         row![
-            text("Console / History").size(16).width(Length::Fill),
+            selectable_text("Console / History").size(16).width(Length::Fill),
             button(text(toggle_label)).on_press(Message::Host(HostMessage::ToggleConsole)),
         ]
         .spacing(8)
@@ -388,10 +394,10 @@ fn view_console_section(host: &HostState) -> Element<'_, Message> {
         let entries = host.filtered_console_entries();
         let mut lines = column![].spacing(2);
         if entries.is_empty() {
-            lines = lines.push(text("No log entries."));
+            lines = lines.push(selectable_text("No log entries."));
         } else {
             for entry in entries.iter().rev().take(200).rev() {
-                lines = lines.push(text(entry.format_line()));
+                lines = lines.push(selectable_text(entry.format_line()));
             }
         }
 

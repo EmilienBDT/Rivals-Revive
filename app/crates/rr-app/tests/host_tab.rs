@@ -15,7 +15,7 @@ use rr_app::host::{
 use rr_app::tray::TrayStatus;
 use rr_core::{AppConfig, LogEntry, LogLevel};
 use rr_server::{
-    GameServerConfig, ServerStatusBadge, ServerTelemetrySnapshot, StartupPhase,
+    GameServerConfig, GameServerHandle, ServerStatusBadge, ServerTelemetrySnapshot, StartupPhase,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -117,6 +117,16 @@ fn validation_rejects_short_name_and_short_private_password() {
     assert_eq!(state.phase, StartupPhase::Stopped);
 
     let _ = state.apply(HostMessage::ServerNameChanged("Friends Room".to_owned()), "");
+    let _ = state.apply(HostMessage::PasswordChanged(String::new()), "");
+    assert_eq!(
+        state.apply(HostMessage::StartClicked, ""),
+        Vec::<HostEffect>::new()
+    );
+    let empty_err = state.error.as_ref().map_or("", |e| e.summary.as_str());
+    assert_eq!(empty_err, "Please enter a password to start the server.");
+    assert!(!empty_err.to_ascii_lowercase().contains("private"));
+    assert_eq!(state.phase, StartupPhase::Stopped);
+
     let _ = state.apply(HostMessage::PasswordChanged("12".to_owned()), "");
     assert_eq!(
         state.apply(HostMessage::StartClicked, ""),
@@ -153,7 +163,15 @@ fn start_progress_online_metrics_and_five_second_ping_cooldown() {
     assert!(start_effects.iter().any(|ef| matches!(ef, HostEffect::StartServer(_))));
 
     let started = state.apply(HostMessage::ServerStarted(Ok(running_snapshot(0))), "");
-    assert_eq!(started, vec![HostEffect::SetTrayStatus(TrayStatus::Hosting)]);
+    assert_eq!(
+        started,
+        vec![
+            HostEffect::SetTrayStatus(TrayStatus::Hosting),
+            HostEffect::AutoJoinHostedServer {
+                server_name: "Rivals Revive Public".to_owned(),
+            },
+        ]
+    );
     assert!(state.is_running());
     assert!((state.startup_progress() - 1.0).abs() < f32::EPSILON);
 
@@ -203,6 +221,9 @@ fn stop_confirmation_modal_and_transient_stopped_notice() {
     );
     assert!(!state.confirm_stop_open);
     assert_eq!(state.phase, StartupPhase::Stopping);
+    assert!(state.is_stopping());
+    assert!(!state.is_starting());
+    assert_ne!(state.status_badge, ServerStatusBadge::Starting);
 
     let stopped_effects = state.apply(HostMessage::ServerStopped, "");
     assert_eq!(
@@ -314,5 +335,75 @@ async fn live_host_runtime_starts_polls_and_shuts_down_cleanly() -> TestResult {
     runtime.clear_console().await;
     runtime.stop().await;
     assert!(runtime.poll_snapshot().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_ephemeral_ports_allow_auto_join_and_switching_to_another_server() -> TestResult {
+    use rr_app::join::JoinRuntime;
+    use rr_client::ClientIdentity;
+    use rr_core::AppPaths;
+
+    let tmp_host = TempDir::new("host-ephem")?;
+    let tmp_remote = TempDir::new("remote-server")?;
+    let host_rt = HostRuntime::new();
+    let join_rt = JoinRuntime::new();
+
+    let host_cfg = GameServerConfig::local_test(tmp_host.0.clone());
+    let _ = host_rt
+        .start_with_config(host_cfg)
+        .await
+        .map_err(|err| format!("failed to start local host: {}", err.summary))?;
+
+    let (hosted_name, hosted_info, hosted_addr) = host_rt
+        .active_local_endpoint()
+        .await
+        .ok_or("expected active local endpoint")?;
+
+    let identity = ClientIdentity {
+        ea_account_id: Some("EA_DUAL_1".to_owned()),
+        persona_id: Some(90_001),
+        display_name: "DualTester".to_owned(),
+        avatar_bytes: None,
+        installed_dlcs: vec![],
+    };
+
+    // Host joins their own server cleanly with zero port conflict.
+    let local_snap = join_rt
+        .connect_local_host(
+            hosted_name,
+            hosted_info,
+            hosted_addr,
+            identity.clone(),
+            AppPaths::from_root(&tmp_host.0),
+        )
+        .await
+        .map_err(|err| format!("failed to auto-join own server: {err:?}"))?;
+    assert!(local_snap.is_local_host);
+    assert_eq!(host_rt.poll_snapshot().await.unwrap().telemetry.online_players, 1);
+
+    // Host can switch to another server while keeping their own hosted server alive.
+    let mut remote_cfg = GameServerConfig::local_test(tmp_remote.0.clone());
+    remote_cfg.server_name = "Remote Test".to_owned();
+    let remote_srv = GameServerHandle::start(remote_cfg).await?;
+    let remote_snap = join_rt
+        .connect_local_host(
+            "Remote Test".to_owned(),
+            remote_srv.endpoint_info(),
+            remote_srv.iroh_node().endpoint_addr(),
+            identity,
+            AppPaths::from_root(&tmp_remote.0),
+        )
+        .await
+        .map_err(|err| format!("failed to switch to second server: {err:?}"))?;
+    assert_eq!(remote_snap.server_name, "Remote Test");
+    assert_eq!(
+        host_rt.poll_snapshot().await.unwrap().telemetry.phase,
+        StartupPhase::Running
+    );
+
+    join_rt.disconnect().await;
+    remote_srv.shutdown().await;
+    host_rt.stop().await;
     Ok(())
 }

@@ -149,7 +149,7 @@ async fn handle_handshake(
             online_players,
             max_players,
             active_sessions,
-            public_sessions,
+            sessions,
             players,
         } => {
             if let Some(cb) = counters_cb {
@@ -163,10 +163,7 @@ async fn handle_handshake(
                 max_players,
                 active_sessions,
                 players,
-                sessions: public_sessions
-                    .iter()
-                    .map(session_summary_to_wire)
-                    .collect(),
+                sessions: sessions.iter().map(session_summary_to_wire).collect(),
                 avatar_accepted,
             })
         }
@@ -190,14 +187,14 @@ async fn handle_handshake(
 }
 
 async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOutcome {
-    let (online_players, max_players, active_sessions, players, public_sessions) = {
+    let (online_players, max_players, active_sessions, players, sessions) = {
         let mgr = lobby.lock().await;
         (
             mgr.online_count(),
             mgr.server_max_players(),
             mgr.active_session_count(),
             mgr.list_online_players(),
-            mgr.list_public_sessions(),
+            mgr.list_all_sessions(),
         )
     };
     encode_reply(&ControlResponse::SessionsList {
@@ -205,10 +202,7 @@ async fn handle_list_sessions(lobby: &Arc<Mutex<LobbyManager>>) -> ControlRpcOut
         max_players,
         active_sessions,
         players,
-        sessions: public_sessions
-            .iter()
-            .map(session_summary_to_wire)
-            .collect(),
+        sessions: sessions.iter().map(session_summary_to_wire).collect(),
     })
 }
 

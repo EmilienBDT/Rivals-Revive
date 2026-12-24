@@ -11,6 +11,7 @@ use rr_network::PingStatus;
 use crate::join::{
     JoinConnectionStatus, JoinMessage, JoinState, SessionSelection, format_local_time_hm,
 };
+use crate::selectable_text::selectable_text;
 use crate::state::{AppState, Message};
 
 /// Widget ID attached to the FPS Cap input so blur commits the preview cleanly.
@@ -21,7 +22,7 @@ pub const FPS_CAP_INPUT_ID: &str = "join-fps-cap-input";
 pub fn view_join(state: &AppState) -> Element<'_, Message> {
     let join = &state.join;
     column![
-        view_session_browser(join),
+        view_session_browser(state, join),
         rule::horizontal(1),
         view_public_servers(state, join),
         rule::horizontal(1),
@@ -31,19 +32,30 @@ pub fn view_join(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
-fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
+fn view_session_browser<'a>(state: &'a AppState, join: &'a JoinState) -> Element<'a, Message> {
     let refresh_label = if join.sessions_refresh_cooldown_secs > 0 {
         format!("Refresh ({}s)", join.sessions_refresh_cooldown_secs)
     } else {
         "Refresh".to_owned()
     };
     let can_refresh = join.is_connected() && join.sessions_refresh_cooldown_secs == 0;
+    let connected_to_local = matches!(
+        &join.connection,
+        JoinConnectionStatus::Connected(snap) if snap.is_local_host
+    );
 
-    let mut header_actions = row![
-        button(text(refresh_label))
-            .on_press_maybe(can_refresh.then_some(Message::Join(JoinMessage::RefreshSessionsClicked))),
-    ]
-    .spacing(6);
+    let mut header_actions = row![].spacing(6);
+    if state.host.is_running() && !connected_to_local {
+        header_actions = header_actions.push(
+            button(text("Join My Hosted Server"))
+                .on_press(Message::Join(JoinMessage::JoinLocalHostClicked)),
+        );
+    }
+    header_actions = header_actions.push(
+        button(text(refresh_label)).on_press_maybe(
+            can_refresh.then_some(Message::Join(JoinMessage::RefreshSessionsClicked)),
+        ),
+    );
     if join.is_connected() {
         header_actions = header_actions.push(
             button(text("Disconnect")).on_press(Message::Join(JoinMessage::DisconnectClicked)),
@@ -53,8 +65,8 @@ fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
     let mut section = column![
         row![
             column![
-                text("Session Browser & Launch").size(16),
-                text("Choose a session before starting Need for Speed Rivals"),
+                selectable_text("Session Browser & Launch").size(16),
+                selectable_text("Choose a session before starting Need for Speed Rivals"),
             ]
             .width(Length::Fill),
             header_actions,
@@ -77,39 +89,22 @@ fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
     if let JoinConnectionStatus::Connected(snap) = &join.connection {
         section = section.push(view_connected_players(snap));
 
-        if snap.sessions.is_empty() {
-            section = section.push(text("No active public sessions."));
-        } else {
-            for session in &snap.sessions {
-                let selected = join.selected_session == SessionSelection::Existing(session.gid);
-                let select_label = if selected { "Selected ✓" } else { "Select" };
-                let mut card = column![
-                    row![
-                        text(format!(
-                            "{} #{} · {}/{}",
-                            session.name, session.gid, session.player_count, session.max_players
-                        ))
-                        .width(Length::Fill),
-                        button(text(select_label)).on_press(Message::Join(
-                            JoinMessage::SelectSession(SessionSelection::Existing(session.gid))
-                        )),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(4);
+        let public_sessions: Vec<_> = snap.sessions.iter().filter(|s| s.is_public).collect();
+        let private_sessions: Vec<_> = snap.sessions.iter().filter(|s| !s.is_public).collect();
 
-                let mut players_row = row![].spacing(8);
-                for player in &session.players {
-                    let initials = avatar_initials(&player.display_name);
-                    let host_tag = if player.is_host { " [Host]" } else { "" };
-                    players_row = players_row.push(text(format!(
-                        "({initials}) {}{host_tag}",
-                        player.display_name
-                    )));
-                }
-                card = card.push(players_row);
-                section = section.push(container(card).padding(8));
+        if public_sessions.is_empty() {
+            section = section.push(selectable_text("No active public sessions."));
+        } else {
+            for session in public_sessions {
+                section = section.push(view_session_card(join, session, false));
+            }
+        }
+
+        if !private_sessions.is_empty() {
+            section = section.push(rule::horizontal(1));
+            section = section.push(selectable_text("Private Sessions").size(14));
+            for session in private_sessions {
+                section = section.push(view_session_card(join, session, true));
             }
         }
     }
@@ -135,17 +130,54 @@ fn view_session_browser(join: &JoinState) -> Element<'_, Message> {
     }
 
     if let Some(feedback) = &join.launch_feedback {
-        section = section.push(text(feedback));
+        section = section.push(selectable_text(feedback));
     }
 
     section.into()
 }
 
+fn view_session_card<'a>(
+    join: &'a JoinState,
+    session: &'a rr_api_types::WireSessionSummary,
+    is_private: bool,
+) -> Element<'a, Message> {
+    let selected = join.selected_session == SessionSelection::Existing(session.gid);
+    let select_label = if selected { "Selected ✓" } else { "Select" };
+    let visibility_tag = if is_private { " [Private]" } else { "" };
+    let mut card = column![
+        row![
+            selectable_text(format!(
+                "{} #{}{visibility_tag} · {}/{}",
+                session.name, session.gid, session.player_count, session.max_players
+            ))
+            .width(Length::Fill),
+            button(text(select_label)).on_press(Message::Join(JoinMessage::SelectSession(
+                SessionSelection::Existing(session.gid)
+            ))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(4);
+
+    let mut players_row = row![].spacing(8);
+    for player in &session.players {
+        let initials = avatar_initials(&player.display_name);
+        let host_tag = if player.is_host { " [Host]" } else { "" };
+        players_row = players_row.push(selectable_text(format!(
+            "({initials}) {}{host_tag}",
+            player.display_name
+        )));
+    }
+    card = card.push(players_row);
+    container(card).padding(8).into()
+}
+
 fn view_connected_players(snap: &crate::join::ConnectedServerSnapshot) -> Element<'_, Message> {
     let mut online_block =
-        column![text(format!("Connected Players ({})", snap.online_players))].spacing(4);
+        column![selectable_text(format!("Connected Players ({})", snap.online_players))].spacing(4);
     if snap.players.is_empty() {
-        online_block = online_block.push(text("No players listed yet."));
+        online_block = online_block.push(selectable_text("No players listed yet."));
     } else {
         for player in &snap.players {
             let initials = avatar_initials(&player.display_name);
@@ -159,7 +191,7 @@ fn view_connected_players(snap: &crate::join::ConnectedServerSnapshot) -> Elemen
                 (true, None) => "In Game".to_owned(),
                 (false, _) => "In Lobby".to_owned(),
             };
-            online_block = online_block.push(text(format!(
+            online_block = online_block.push(selectable_text(format!(
                 "({initials}) {}{you_tag} · {status_text}",
                 player.display_name
             )));
@@ -177,7 +209,7 @@ fn view_connection_status(join: &JoinState) -> Element<'_, Message> {
         }
         JoinConnectionStatus::Blocked(msg) | JoinConnectionStatus::Error(msg) => msg.clone(),
     };
-    text(label).into()
+    selectable_text(label).into()
 }
 
 fn view_session_quick_choices(join: &JoinState) -> Element<'_, Message> {
@@ -192,7 +224,7 @@ fn view_session_quick_choices(join: &JoinState) -> Element<'_, Message> {
 
 fn view_new_session_form(join: &JoinState) -> Element<'_, Message> {
     let name_col = column![
-        text("Session Name (optional)"),
+        selectable_text("Session Name (optional)"),
         text_input("", &join.new_session_name)
             .on_input(|val| Message::Join(JoinMessage::NewSessionNameChanged(val))),
     ]
@@ -211,7 +243,7 @@ fn view_new_session_form(join: &JoinState) -> Element<'_, Message> {
             "⧉"
         };
         let pwd_col = column![
-            text("Session Password (optional)"),
+            selectable_text("Session Password (optional)"),
             row![
                 text_input("", join.new_session_password.as_str())
                     .secure(!join.show_new_session_password)
@@ -235,18 +267,18 @@ fn view_new_session_form(join: &JoinState) -> Element<'_, Message> {
 
 fn view_advanced_launch(join: &JoinState) -> Element<'_, Message> {
     let fps_col = column![
-        text("FPS Cap"),
+        selectable_text("FPS Cap"),
         text_input("", &join.fps_cap_input)
             .id(iced::widget::Id::new(FPS_CAP_INPUT_ID))
             .on_input(|val| Message::Join(JoinMessage::FpsCapChanged(val)))
             .on_submit(Message::Join(JoinMessage::CommitFpsCap)),
-        text(join.fps_preview_text()),
+        selectable_text(join.fps_preview_text()),
     ]
     .spacing(4)
     .width(Length::Fill);
 
     let args_col = column![
-        text("Custom Arguments"),
+        selectable_text("Custom Arguments"),
         text_input("", &join.custom_args)
             .on_input(|val| Message::Join(JoinMessage::CustomArgsChanged(val))),
     ]
@@ -255,7 +287,7 @@ fn view_advanced_launch(join: &JoinState) -> Element<'_, Message> {
 
     let mut col = column![row![fps_col, args_col].spacing(10)].spacing(6);
     if let Some(err) = &join.fps_cap_error {
-        col = col.push(text(err));
+        col = col.push(selectable_text(err));
     }
     container(col).padding(8).into()
 }
@@ -276,8 +308,8 @@ fn view_public_servers<'a>(state: &'a AppState, join: &'a JoinState) -> Element<
     let mut section = column![
         row![
             column![
-                text("Public Servers").size(16),
-                text(format!("Auto-refresh every minute · Last: {last_text}")),
+                selectable_text("Public Servers").size(16),
+                selectable_text(format!("Auto-refresh every minute · Last: {last_text}")),
             ]
             .width(Length::Fill),
             button(text(refresh_label))
@@ -291,12 +323,12 @@ fn view_public_servers<'a>(state: &'a AppState, join: &'a JoinState) -> Element<
     .spacing(8);
 
     if let Some(err) = &join.public_error {
-        section = section.push(text(format!("Directory error: {err}")));
+        section = section.push(selectable_text(format!("Directory error: {err}")));
     }
 
     let page_items = join.page_slice();
     if page_items.is_empty() {
-        section = section.push(text(if join.loading_public {
+        section = section.push(selectable_text(if join.loading_public {
             "Loading public servers..."
         } else {
             "No public servers available."
@@ -357,15 +389,15 @@ fn view_server_row(srv: &rr_client::PublicServerListing) -> Element<'_, Message>
                 .on_press(Message::Join(JoinMessage::JoinPublicClicked(id)))
                 .into()
         }
-        ServerStatus::Full => text("Full").into(),
-        ServerStatus::Offline | ServerStatus::Maintenance => text("Offline").into(),
+        ServerStatus::Full => selectable_text("Full").into(),
+        ServerStatus::Offline | ServerStatus::Maintenance => selectable_text("Offline").into(),
     };
 
     container(
         row![
             column![
-                text(format!("{}{official_tag}", srv.entry.name)),
-                text(format!("{players_text} · {ping_text}")),
+                selectable_text(format!("{}{official_tag}", srv.entry.name)),
+                selectable_text(format!("{players_text} · {ping_text}")),
             ]
             .width(Length::Fill),
             action,
@@ -391,7 +423,7 @@ fn view_join_private(join: &JoinState) -> Element<'_, Message> {
 
     // Intentionally zero placeholders inside inputs in Join Private Server.
     let name_col = column![
-        text("Server Name"),
+        selectable_text("Server Name"),
         text_input("", &join.private_name)
             .on_input(|val| Message::Join(JoinMessage::PrivateNameChanged(val))),
     ]
@@ -399,7 +431,7 @@ fn view_join_private(join: &JoinState) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let pwd_col = column![
-        text("Password"),
+        selectable_text("Password"),
         row![
             text_input("", join.private_password.as_str())
                 .secure(!join.show_private_password)
@@ -416,7 +448,7 @@ fn view_join_private(join: &JoinState) -> Element<'_, Message> {
     .width(Length::Fill);
 
     column![
-        text("Join Private Server").size(16),
+        selectable_text("Join Private Server").size(16),
         row![name_col, pwd_col].spacing(10),
         button(text("Join Private")).on_press(Message::Join(JoinMessage::JoinPrivateClicked)),
     ]

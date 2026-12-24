@@ -105,6 +105,8 @@ pub struct ConnectedLobbyRefresh {
 pub struct ConnectedServerSnapshot {
     /// Connected server display name.
     pub server_name: String,
+    /// `true` when connected to the server hosted locally by this same app instance.
+    pub is_local_host: bool,
     /// Local client's assigned `iroh` mesh peer slot.
     pub local_peer_slot: u16,
     /// Current online players across the server.
@@ -164,6 +166,8 @@ pub enum JoinMessage {
     CopyPrivatePassword,
     /// User clicked Join Private.
     JoinPrivateClicked,
+    /// User clicked to rejoin their own locally hosted server.
+    JoinLocalHostClicked,
     /// Connection attempt completed.
     ConnectionFinished(Result<ConnectedServerSnapshot, JoinConnectFailure>),
     /// User clicked Disconnect.
@@ -221,6 +225,11 @@ pub enum JoinEffect {
         server_name: String,
         /// Plaintext password zeroized on drop.
         password: Zeroizing<String>,
+    },
+    /// Connect to the server hosted locally by this same application instance.
+    ConnectLocalHost {
+        /// Display name of the hosted server.
+        server_name: String,
     },
     /// Disconnect from the active host and remove local `hosts` redirect.
     Disconnect,
@@ -501,6 +510,7 @@ impl JoinState {
                 }
             }
             JoinMessage::JoinPrivateClicked => self.handle_join_private(worker_base_url),
+            JoinMessage::JoinLocalHostClicked => Vec::new(),
             JoinMessage::ConnectionFinished(res) => self.handle_connection_finished(res),
             JoinMessage::DisconnectClicked => vec![JoinEffect::Disconnect],
             JoinMessage::Disconnected => {
@@ -953,7 +963,47 @@ impl JoinRuntime {
                 return Err(map_client_error(err));
             }
         };
-        self.finalize_connection(session, node, &paths).await
+        self.finalize_connection(session, node, &paths, false).await
+    }
+
+    /// Connects directly to the server hosted locally by this same application instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a classified [`JoinConnectFailure`].
+    pub async fn connect_local_host(
+        &self,
+        server_name: String,
+        endpoint_info: rr_api_types::IrohEndpointInfo,
+        endpoint_addr: rr_network::EndpointAddr,
+        identity: ClientIdentity,
+        paths: AppPaths,
+    ) -> Result<ConnectedServerSnapshot, JoinConnectFailure> {
+        self.disconnect().await;
+        let node = IrohNode::bind(IrohNodeConfig::default())
+            .await
+            .map_err(|err| JoinConnectFailure::Error(err.to_string()))?;
+        if let Err(err) = node.wait_online().await {
+            tracing::warn!(error = %err, "iroh endpoint did not finish relay registration before local host connect");
+        }
+        let session = match ConnectedHostSession::connect_to_addr(
+            &node,
+            server_name,
+            endpoint_info,
+            endpoint_addr,
+            &identity,
+            HostConnectConfig::default(),
+            None,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                node.close().await;
+                return Err(map_client_error(err));
+            }
+        };
+        self.finalize_connection(session, node, &paths, true).await
     }
 
     /// Resolves and connects to a password-protected private server over HTTPS + `iroh`.
@@ -995,7 +1045,7 @@ impl JoinRuntime {
                 return Err(map_client_error(err));
             }
         };
-        self.finalize_connection(session, node, &paths).await
+        self.finalize_connection(session, node, &paths, false).await
     }
 
     async fn finalize_connection(
@@ -1003,6 +1053,7 @@ impl JoinRuntime {
         session: ConnectedHostSession,
         node: IrohNode,
         paths: &AppPaths,
+        is_local_host: bool,
     ) -> Result<ConnectedServerSnapshot, JoinConnectFailure> {
         let (hosts_redirect_active, hosts_warning) = apply_hosts_redirect(paths);
         let state = session.state();
@@ -1017,6 +1068,7 @@ impl JoinRuntime {
                 ..
             } => ConnectedServerSnapshot {
                 server_name,
+                is_local_host,
                 local_peer_slot: peer_slot,
                 online_players,
                 max_players,
@@ -1027,6 +1079,7 @@ impl JoinRuntime {
             },
             _ => ConnectedServerSnapshot {
                 server_name: session.server_name().to_owned(),
+                is_local_host,
                 local_peer_slot: 0,
                 online_players: 0,
                 max_players: 0,
