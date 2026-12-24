@@ -4659,11 +4659,14 @@ dependencies = [
  "image",
  "rr-api-types",
  "rr-core",
+ "rr-network",
+ "rr-server",
  "rr-system",
  "tokio",
  "tracing",
  "tray-icon",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

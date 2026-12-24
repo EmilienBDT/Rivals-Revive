@@ -11,6 +11,7 @@ use rr_core::{
 };
 use rr_system::{SystemTheme, UpdateCheckMode, UpdateCheckOutcome};
 
+use crate::host::{HostEffect, HostMessage, HostState};
 use crate::tray::{TrayCommand, TrayStatus};
 
 /// Top-level navigation tabs in the Rivals Revive desktop shell.
@@ -45,8 +46,10 @@ pub enum ShellEffect {
     ShutdownAndExit,
     /// Execute an asynchronous update check (manual or automatic).
     TriggerUpdateCheck(UpdateCheckMode),
-    /// Refresh the system tray tooltip text.
+    /// Update the system tray tooltip text.
     UpdateTrayTooltip(TrayStatus),
+    /// Execute a Host tab side effect.
+    Host(HostEffect),
 }
 
 /// Messages processed by the Elm `update` function.
@@ -74,6 +77,10 @@ pub enum Message {
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
     /// Dismiss the active one-time update banner.
     DismissUpdateBanner,
+    /// Host tab action or async event.
+    Host(HostMessage),
+    /// One-second UI tick driving uptime, cooldowns, transient notices, and polling.
+    Tick1s,
     /// No-op placeholder message.
     NoOp,
 }
@@ -105,6 +112,8 @@ pub struct AppState {
     pub update_status_text: Option<String>,
     /// Optional non-fatal status/error note when persisting configuration fails.
     pub last_shell_error: Option<String>,
+    /// Host tab state machine.
+    pub host: HostState,
 }
 
 impl AppState {
@@ -116,6 +125,7 @@ impl AppState {
         i18n: I18n,
         system_theme: SystemTheme,
     ) -> Self {
+        let host = HostState::from_config(&config);
         Self {
             paths,
             config,
@@ -129,6 +139,7 @@ impl AppState {
             checking_updates: false,
             update_status_text: None,
             last_shell_error: None,
+            host,
         }
     }
 
@@ -149,6 +160,12 @@ impl AppState {
                 SystemTheme::Dark => Theme::Dark,
             },
         }
+    }
+
+    /// Returns `true` when the 1-second timer subscription should run.
+    #[must_use]
+    pub const fn needs_second_tick(&self) -> bool {
+        self.host.needs_second_tick()
     }
 
     /// Returns the static application metadata tuple `(name, version, author, license)`.
@@ -214,8 +231,41 @@ impl AppState {
                 self.update_banner = None;
                 Vec::new()
             }
+            Message::Host(host_msg) => {
+                let worker_url = self.config.worker.base_url.clone();
+                let effects = self.host.apply(host_msg, &worker_url);
+                self.process_host_effects(effects)
+            }
+            Message::Tick1s => {
+                let effects = self.host.tick_1s();
+                self.process_host_effects(effects)
+            }
             Message::NoOp => Vec::new(),
         }
+    }
+
+    fn process_host_effects(&mut self, effects: Vec<HostEffect>) -> Vec<ShellEffect> {
+        let mut out = Vec::new();
+        for effect in effects {
+            match effect {
+                HostEffect::PersistHostConfig {
+                    server_name,
+                    visibility,
+                    max_players,
+                } => {
+                    self.config.host.server_name = server_name;
+                    self.config.host.visibility = visibility;
+                    self.config.host.max_players = max_players;
+                    self.persist_config();
+                }
+                HostEffect::SetTrayStatus(status) => {
+                    self.tray_status = status;
+                    out.push(ShellEffect::UpdateTrayTooltip(status));
+                }
+                other => out.push(ShellEffect::Host(other)),
+            }
+        }
+        out
     }
 
     fn handle_update_result(&mut self, result: Result<UpdateCheckOutcome, String>) {

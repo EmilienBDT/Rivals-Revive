@@ -3,16 +3,23 @@
 #![deny(unsafe_code)]
 
 pub mod events;
+pub mod host;
 pub mod icons;
 pub mod state;
 pub mod tray;
 pub mod view;
+pub mod view_host;
+
+use std::time::Duration;
 
 use iced::{Size, Subscription, Task, window};
 use rr_core::{APP_VERSION, AppConfig, AppPaths, I18n};
-use rr_system::{SemVer, SystemTheme, UpdateCheckMode, UpdaterClient, UpdaterConfig, detect_system_theme};
+use rr_system::{
+    SemVer, SystemTheme, UpdateCheckMode, UpdaterClient, UpdaterConfig, detect_system_theme,
+};
 
 use crate::events::ShellEvent;
+use crate::host::{HostEffect, HostMessage, global_host_runtime};
 use crate::state::{AppState, Message, ShellEffect};
 use crate::tray::{SystemTray, TrayStatus};
 
@@ -101,7 +108,12 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
             ShellEffect::ShutdownAndExit => {
                 events::signal_shutdown();
                 tray::clear_local_tray();
-                tasks.push(iced::exit());
+                tasks.push(
+                    Task::perform(async { global_host_runtime().stop().await }, |()| {
+                        Message::NoOp
+                    })
+                    .chain(iced::exit()),
+                );
             }
             ShellEffect::TriggerUpdateCheck(mode) => {
                 tasks.push(spawn_update_check(
@@ -113,10 +125,104 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
             ShellEffect::UpdateTrayTooltip(status) => {
                 update_tray_tooltip(status, &state.i18n);
             }
+            ShellEffect::Host(effect) => {
+                tasks.push(run_host_effect(state, effect));
+            }
         }
     }
 
     Task::batch(tasks)
+}
+
+fn run_host_effect(state: &AppState, effect: HostEffect) -> Task<Message> {
+    match effect {
+        HostEffect::StartServer(req) => {
+            let paths = state.paths.clone();
+            Task::perform(
+                async move { global_host_runtime().start(paths, req).await },
+                |res| Message::Host(HostMessage::ServerStarted(res)),
+            )
+        }
+        HostEffect::StopServer => Task::perform(
+            async { global_host_runtime().stop().await },
+            |()| Message::Host(HostMessage::ServerStopped),
+        ),
+        HostEffect::RefreshPing => Task::perform(
+            async {
+                global_host_runtime().trigger_ping_refresh().await;
+            },
+            |()| Message::NoOp,
+        ),
+        HostEffect::PollTelemetry => Task::perform(
+            async { global_host_runtime().poll_snapshot().await },
+            |opt| match opt {
+                Some(snap) => Message::Host(HostMessage::TelemetryPolled(snap)),
+                None => Message::NoOp,
+            },
+        ),
+        HostEffect::KickPlayer { uid } => Task::perform(
+            async move { global_host_runtime().kick_player(uid).await },
+            |res| Message::Host(HostMessage::ModerationFinished(res)),
+        ),
+        HostEffect::BanPlayer { uid, ea_account_id } => Task::perform(
+            async move { global_host_runtime().ban_player(uid, ea_account_id).await },
+            |res| Message::Host(HostMessage::ModerationFinished(res)),
+        ),
+        HostEffect::UnbanAccount { ea_account_id } => Task::perform(
+            async move { global_host_runtime().unban_account(&ea_account_id).await },
+            |res| Message::Host(HostMessage::ModerationFinished(res)),
+        ),
+        HostEffect::ClearConsole => Task::perform(
+            async { global_host_runtime().clear_console().await },
+            |()| Message::NoOp,
+        ),
+        HostEffect::CopyToClipboard(text) => iced::clipboard::write(text),
+        HostEffect::ConfigureFirewall => Task::perform(
+            async {
+                tokio::task::spawn_blocking(configure_firewall_blocking)
+                    .await
+                    .unwrap_or_else(|err| Err(format!("firewall task failed: {err}")))
+            },
+            |res| Message::Host(HostMessage::FirewallFixFinished(res)),
+        ),
+        HostEffect::OpenLogsFolder => {
+            open_folder_best_effort(&state.paths.logs_dir());
+            Task::none()
+        }
+        HostEffect::PersistHostConfig { .. } | HostEffect::SetTrayStatus(_) => Task::none(),
+    }
+}
+
+fn configure_firewall_blocking() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let app_exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let targets = rr_system::FirewallTargets {
+            app_exe,
+            game_exe: rr_system::InstallationDiscovery::discover().game_exe,
+        };
+        let manager = rr_system::FirewallManager::windows_defender();
+        let report = manager
+            .ensure_rules(&targets)
+            .map_err(|err| err.to_string())?;
+        if report.all_configured {
+            Ok("Windows Defender Firewall rules configured.".to_owned())
+        } else {
+            Err("Some firewall rules could not be applied. Run as administrator and retry.".to_owned())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("Firewall configuration is only required on Windows.".to_owned())
+    }
+}
+
+fn open_folder_best_effort(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
 }
 
 fn update_tray_tooltip(status: TrayStatus, i18n: &I18n) {
@@ -141,7 +247,7 @@ fn spawn_update_check(
     )
 }
 
-fn subscription(_state: &AppState) -> Subscription<Message> {
+fn subscription(state: &AppState) -> Subscription<Message> {
     let opened = window::open_events().map(Message::WindowOpened);
     let close_reqs = window::close_requests().map(Message::WindowCloseRequested);
     let theme_changes = iced::system::theme_changes().map(|mode| match mode {
@@ -155,5 +261,10 @@ fn subscription(_state: &AppState) -> Subscription<Message> {
         ShellEvent::ExternalWakeup => Message::ExternalWakeup,
     });
 
-    Subscription::batch([opened, close_reqs, theme_changes, shell_events])
+    if state.needs_second_tick() {
+        let tick = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick1s);
+        Subscription::batch([opened, close_reqs, theme_changes, shell_events, tick])
+    } else {
+        Subscription::batch([opened, close_reqs, theme_changes, shell_events])
+    }
 }

@@ -32,7 +32,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     }
 
     let body: Element<'_, Message> = match state.active_tab {
-        Tab::Host => view_host_placeholder(state),
+        Tab::Host => crate::view_host::view_host(state),
         Tab::Join => view_join_placeholder(state),
         Tab::Settings => view_settings(state),
     };
@@ -74,20 +74,6 @@ fn update_banner_view<'a>(
     )
     .width(Length::Fill)
     .padding([8, 16])
-    .into()
-}
-
-fn view_host_placeholder(state: &AppState) -> Element<'_, Message> {
-    column![
-        text(state.i18n.t("tab-host")).size(20),
-        text(state.i18n.t("host-visibility-label")),
-        text(format!(
-            "{} — {}",
-            state.i18n.t("host-status-stopped"),
-            state.i18n.t("app-tagline")
-        )),
-    ]
-    .spacing(10)
     .into()
 }
 

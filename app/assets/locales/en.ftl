@@ -87,6 +87,11 @@ host-action-unban = Unban
 host-banlist-title = Banned players (EA Account ID)
 host-banlist-empty = No banned players.
 host-ban-confirm = Ban { $player } (EA ID: { $ea_id }) from this server?
+host-ban-confirm-simple = Do you really want to ban { $player }?
+host-stop-confirm = Do you really want to stop the server?
+host-fix-firewall = Configure Firewall
+host-switch-private = Switch to Private
+host-open-logs = Open Logs Folder
 
 host-console-title = Server console & history
 host-console-clear = Clear view
