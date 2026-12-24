@@ -21,7 +21,7 @@ use rr_network::{
 use rr_protocol::blaze::{BlazeCoreConfig, BlazeCoreRouter, BlazeSessionState, RedirectorConfig};
 use rr_protocol::bytevault::{is_http_prefix, serve_bytevault_tls_connection};
 use rr_protocol::dlc::DlcInventory;
-use rr_protocol::fire2::Fire2Frame;
+use rr_protocol::fire2::{Fire2Frame, Fire2MessageType};
 use rr_protocol::gamemanager::GameManagerConfig;
 use rr_protocol::qos::{QosConfig, reply_qos_udp_once, serve_qos_http_stream};
 use rr_protocol::tls::{ServerIdentity, TlsServerConfig, accept_tls11_rc4};
@@ -43,6 +43,10 @@ use crate::worker_sync::{
     HealthCallback, StatsProvider, WorkerHeartbeatConfig, WorkerSyncClient, WorkerSyncMode,
     spawn_heartbeat_loop_with_health,
 };
+
+/// Interval for post-login server-to-client `Blaze` transport keepalive `PING` frames.
+/// Keeps `NFS14.exe` from dropping an idle `Blaze` TCP session with error `0x800e0000`.
+const BLAZE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 struct LiveServerCounters {
@@ -1122,6 +1126,9 @@ async fn handle_blaze_or_bytevault(
         lobby.lock().await.attach_blaze_peer(slot, &mut session);
     }
     let mut buf = first_chunk;
+    let mut ping_seq: u16 = 0;
+    let keepalive_sleep = tokio::time::sleep(BLAZE_KEEPALIVE_INTERVAL);
+    tokio::pin!(keepalive_sleep);
 
     'conn: loop {
         loop {
@@ -1134,6 +1141,23 @@ async fn handle_blaze_or_bytevault(
                 }
             };
             buf.drain(..consumed);
+            match frame.msg_type {
+                Fire2MessageType::Ping => {
+                    let pong = Fire2Frame::ping_reply(frame.seq);
+                    if write_frame(&mut tls, &pong).await.is_err() {
+                        break 'conn;
+                    }
+                    keepalive_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + BLAZE_KEEPALIVE_INTERVAL);
+                    continue;
+                }
+                Fire2MessageType::PingReply => {
+                    tracing::trace!(%peer, seq = frame.seq, "blaze keepalive ping reply received");
+                    continue;
+                }
+                _ => {}
+            }
             let rpc = rr_protocol::blaze::rpc_name(frame.component, frame.command);
             tracing::debug!(
                 %peer,
@@ -1142,6 +1166,7 @@ async fn handle_blaze_or_bytevault(
                 comp = frame.component,
                 cmd = frame.command,
                 seq = frame.seq,
+                msg_type = ?frame.msg_type,
                 %rpc,
                 payload_len = frame.payload.len(),
                 "blaze frame received"
@@ -1171,9 +1196,7 @@ async fn handle_blaze_or_bytevault(
                     break 'conn;
                 }
             };
-            if outcome.reply.is_none() && outcome.direct_notifications.is_empty() {
-                tracing::debug!(%peer, %rpc, "blaze frame produced no reply");
-            }
+            let mut sent_any = false;
             if let Some(reply) = outcome.reply {
                 tracing::debug!(
                     %peer,
@@ -1187,11 +1210,36 @@ async fn handle_blaze_or_bytevault(
                 if write_frame(&mut tls, &reply).await.is_err() {
                     break 'conn;
                 }
+                sent_any = true;
             }
             for notif in outcome.direct_notifications {
                 if write_frame(&mut tls, &notif).await.is_err() {
                     break 'conn;
                 }
+                sent_any = true;
+            }
+            if !sent_any && frame.msg_type == Fire2MessageType::Request {
+                // Mirror native Blaze behavior: acknowledge unhandled RPC requests with an empty
+                // reply so the game does not stall until `defaultRequestTimeout` (30s) and drop
+                // back to Solo with an EA/Origin connection error.
+                tracing::debug!(
+                    %peer,
+                    comp = frame.component,
+                    cmd = frame.command,
+                    seq = frame.seq,
+                    %rpc,
+                    "sending empty acknowledgement for unhandled Blaze RPC"
+                );
+                let ack = Fire2Frame::reply(frame.component, frame.command, frame.seq, Vec::new());
+                if write_frame(&mut tls, &ack).await.is_err() {
+                    break 'conn;
+                }
+                sent_any = true;
+            }
+            if sent_any {
+                keepalive_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + BLAZE_KEEPALIVE_INTERVAL);
             }
         }
 
@@ -1203,15 +1251,34 @@ async fn handle_blaze_or_bytevault(
                 }
             }
             maybe_notif = notify_rx.recv() => {
-                if let Some(notif) = maybe_notif
-                    && write_frame(&mut tls, &notif).await.is_err()
-                {
+                if let Some(notif) = maybe_notif {
+                    if write_frame(&mut tls, &notif).await.is_err() {
+                        break 'conn;
+                    }
+                    keepalive_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + BLAZE_KEEPALIVE_INTERVAL);
+                }
+            }
+            () = &mut keepalive_sleep, if session.uid.is_some() => {
+                let ping = Fire2Frame::ping(ping_seq);
+                tracing::trace!(%peer, uid = ?session.uid, seq = ping_seq, "sending blaze keepalive ping");
+                if write_frame(&mut tls, &ping).await.is_err() {
                     break 'conn;
                 }
+                ping_seq = ping_seq.wrapping_add(1);
+                keepalive_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + BLAZE_KEEPALIVE_INTERVAL);
             }
             read_res = tls.read_app_data() => {
                 match read_res {
-                    Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+                    Ok(Some(chunk)) => {
+                        buf.extend_from_slice(&chunk);
+                        keepalive_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + BLAZE_KEEPALIVE_INTERVAL);
+                    }
                     Ok(None) => {
                         tracing::debug!(%peer, uid = ?session.uid, "blaze TLS session closed by peer");
                         break 'conn;

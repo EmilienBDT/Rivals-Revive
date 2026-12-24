@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use iroh::address_lookup::AddrFilter;
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use rr_api_types::{IROH_ALPN, IROH_ALPN_STR, IrohEndpointInfo};
 
@@ -22,6 +22,8 @@ pub const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(250);
 /// Default maximum number of connection attempts in [`IrohNode::connect_with_retry`].
 pub const DEFAULT_RECONNECT_MAX_ATTEMPTS: usize = 3;
+/// Default QUIC keep-alive interval preventing idle relay path expiry (`30s` in `iroh`).
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Relay selection strategy for [`IrohNodeConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -161,13 +163,17 @@ impl IrohNode {
             IrohRelaySetting::Custom(url) => RelayMode::custom([url.clone()]),
         };
 
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(DEFAULT_KEEP_ALIVE_INTERVAL)
+            .build();
         let mut builder = if config.local_loopback_only {
             Endpoint::builder(presets::Minimal)
         } else {
             Endpoint::builder(presets::N0)
         }
         .alpns(vec![config.alpn.clone()])
-        .relay_mode(relay_mode);
+        .relay_mode(relay_mode)
+        .transport_config(transport);
 
         if let Some(secret_key) = config.secret_key {
             builder = builder.secret_key(secret_key);

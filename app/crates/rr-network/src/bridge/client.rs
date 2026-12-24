@@ -156,6 +156,16 @@ impl ClientLoopbackBridge {
             qos_udp_secondary: qos_udp_2.local_addr()?,
             gameplay_udp: game_udp.local_addr()?,
         };
+        tracing::info!(
+            redirector = %addrs.redirector_tcp,
+            blaze = %addrs.blaze_tcp,
+            qos_http = %addrs.qos_http_tcp,
+            qos_udp_primary = %addrs.qos_udp_primary,
+            qos_udp_secondary = %addrs.qos_udp_secondary,
+            gameplay_udp = %addrs.gameplay_udp,
+            local_slot = config.local_slot,
+            "client loopback bridge bound"
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let permits = Arc::new(Semaphore::new(config.max_concurrent_streams.max(1)));
@@ -255,17 +265,24 @@ fn spawn_tcp_bridge(
                     children.retain(|h| !h.is_finished());
                     children.push(tokio::spawn(async move {
                         let _permit = permit;
-                        let Ok((mut send, recv)) = conn_c.open_bi().await else {
+                        tracing::debug!(?channel, %peer, "bridge accepted local TCP connection");
+                        let Ok((mut send, recv)) = conn_c.open_bi().await.map_err(|err| {
+                            tracing::warn!(?channel, %peer, error = %err, "bridge failed to open iroh stream");
+                            err
+                        }) else {
                             return;
                         };
                         let header = StreamHeader {
                             channel,
                             src_port: peer.port(),
                         };
-                        if write_stream_header(&mut send, header).await.is_err() {
+                        if let Err(err) = write_stream_header(&mut send, header).await {
+                            tracing::warn!(?channel, %peer, error = %err, "bridge failed to write stream header");
                             return;
                         }
-                        let _ = pump_tcp_and_quic(tcp, send, recv).await;
+                        if let Err(err) = pump_tcp_and_quic(tcp, send, recv).await {
+                            tracing::debug!(?channel, %peer, error = %err, "bridge TCP/QUIC relay closed with error");
+                        }
                     }));
                 }
             }

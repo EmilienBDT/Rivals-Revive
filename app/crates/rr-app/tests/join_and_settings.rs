@@ -20,7 +20,7 @@ use rr_app::settings::{SettingsEffect, SettingsMessage, SettingsState};
 use rr_app::tray::TrayStatus;
 use rr_client::PublicServerListing;
 use rr_core::{AppConfig, AppPaths};
-use rr_network::RouteKind;
+use rr_network::{PingStatus, RouteKind};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -331,4 +331,27 @@ fn local_time_formatters_omit_seconds() {
 
     let en_dt = format_local_datetime_hm(1_798_000_000, "en");
     assert_eq!(en_dt.matches(':').count(), 1);
+}
+
+#[test]
+fn directory_refresh_preserves_cached_ping_when_relay_probe_is_skipped() {
+    let mut state = JoinState::from_config(&AppConfig::default());
+    let mut initial_item = sample_listing("off_eu", "Rivals Revive Official EU", true);
+    initial_item.ping = Some(PingStatus::Reachable { rtt_ms: 42 });
+    let _ = state.apply(JoinMessage::PublicDirectoryLoaded(Ok(vec![initial_item])), "");
+    assert_eq!(
+        state.public_servers[0].ping,
+        Some(PingStatus::Reachable { rtt_ms: 42 })
+    );
+
+    // Refresh without relay probe (as happens while connected) preserves cached ping & route.
+    let mut updated_item = sample_listing("off_eu", "Rivals Revive Official EU", true);
+    updated_item.ping = None;
+    updated_item.route = RouteKind::Unknown;
+    let _ = state.apply(JoinMessage::PublicDirectoryLoaded(Ok(vec![updated_item])), "");
+    assert_eq!(
+        state.public_servers[0].ping,
+        Some(PingStatus::Reachable { rtt_ms: 42 })
+    );
+    assert_eq!(state.public_servers[0].route, RouteKind::RelayDerp);
 }

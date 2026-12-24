@@ -277,3 +277,49 @@ fn port_blocker_parsers_extract_pid_and_name() {
     assert_eq!(blocker.process_name.as_deref(), Some("rr-server"));
     assert_eq!(parse_linux_ss_blocker(ss_out, 9999), None);
 }
+
+#[tokio::test]
+async fn blaze_acknowledges_unknown_requests_and_handles_transport_pings() -> TestResult {
+    use rr_protocol::fire2::{Fire2Frame, Fire2MessageType};
+    use rr_protocol::tls::connect_tls11_rc4_client;
+    use tokio::net::TcpStream;
+
+    let dir = unique_temp_dir("blaze_ack_ping")?;
+    let server = GameServerHandle::start(GameServerConfig::local_test(dir.clone())).await?;
+    let blaze_addr = server.bound_addrs().blaze_tcp;
+
+    let stream = TcpStream::connect(blaze_addr).await?;
+    let (mut tls, _cert) = connect_tls11_rc4_client(stream, 0x0300).await?;
+
+    // 1. PingReply must be silently ignored without error or reply.
+    tls.write_app_data(&Fire2Frame::ping_reply(99).encode()?)
+        .await?;
+
+    // 2. Client Ping must receive matching PingReply.
+    tls.write_app_data(&Fire2Frame::ping(7).encode()?).await?;
+    let pong_raw = tokio::time::timeout(Duration::from_secs(5), tls.read_app_data())
+        .await??
+        .ok_or("unexpected EOF waiting for ping reply")?;
+    let pong = Fire2Frame::decode_exact(&pong_raw)?;
+    assert_eq!(pong.msg_type, Fire2MessageType::PingReply);
+    assert_eq!(pong.seq, 7);
+
+    // 3. Unhandled RPC request must receive an empty Reply matching (comp, cmd, seq).
+    let unknown_req = Fire2Frame::request(9, 23, 42, Vec::new());
+    tls.write_app_data(&unknown_req.encode()?).await?;
+    let ack_raw = tokio::time::timeout(Duration::from_secs(5), tls.read_app_data())
+        .await??
+        .ok_or("unexpected EOF waiting for empty ack")?;
+    let ack = Fire2Frame::decode_exact(&ack_raw)?;
+    assert_eq!(ack.msg_type, Fire2MessageType::Reply);
+    assert_eq!(ack.component, 9);
+    assert_eq!(ack.command, 23);
+    assert_eq!(ack.seq, 42);
+    assert_eq!(ack.error, 0);
+    assert_eq!(ack.payload, [] as [u8; 0]);
+
+    drop(tls);
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

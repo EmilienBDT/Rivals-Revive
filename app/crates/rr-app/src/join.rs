@@ -591,7 +591,25 @@ impl JoinState {
         self.public_auto_refresh_countdown_secs = PUBLIC_AUTO_REFRESH_SECS;
         match res {
             Ok(servers) => {
-                self.public_servers = servers;
+                // Preserve cached ping/route when a refresh ran while connected and skipped
+                // relay probing to avoid triggering DERP rate limits.
+                let cached: std::collections::BTreeMap<_, _> = self
+                    .public_servers
+                    .iter()
+                    .map(|s| (s.entry.id.clone(), (s.ping.clone(), s.route)))
+                    .collect();
+                self.public_servers = servers
+                    .into_iter()
+                    .map(|mut s| {
+                        if s.ping.is_none()
+                            && let Some((prev_ping, prev_route)) = cached.get(&s.entry.id)
+                        {
+                            s.ping.clone_from(prev_ping);
+                            s.route = *prev_route;
+                        }
+                        s
+                    })
+                    .collect();
                 self.public_error = None;
                 let total = self.total_pages();
                 self.current_page = self.current_page.clamp(1, total);
@@ -812,6 +830,7 @@ struct ActiveJoinSession {
 #[derive(Default)]
 pub struct JoinRuntime {
     active: Arc<Mutex<Option<ActiveJoinSession>>>,
+    probe_node: Arc<Mutex<Option<Arc<IrohNode>>>>,
 }
 
 impl fmt::Debug for JoinRuntime {
@@ -843,14 +862,40 @@ impl JoinRuntime {
             .await
             .map_err(|err| err.user_summary())?;
 
-        if let Ok(probe_node) = IrohNode::bind(IrohNodeConfig::default()).await {
-            let _ = probe_node.wait_online().await;
+        // Avoid opening extra DERP connections while already connected so public relays do not
+        // rate-limit or throttle the active gameplay tunnel.
+        if self.active.lock().await.is_some() {
+            return Ok(resp
+                .servers
+                .into_iter()
+                .map(|entry| PublicServerListing {
+                    entry,
+                    ping: None,
+                    route: rr_network::RouteKind::Unknown,
+                })
+                .collect());
+        }
+
+        let probe_node = {
+            let mut guard = self.probe_node.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                Some(Arc::clone(existing))
+            } else if let Ok(node) = IrohNode::bind(IrohNodeConfig::default()).await {
+                let _ = node.wait_online().await;
+                let shared = Arc::new(node);
+                *guard = Some(Arc::clone(&shared));
+                Some(shared)
+            } else {
+                None
+            }
+        };
+
+        if let Some(probe_node) = probe_node {
             let ping_cfg = BatchPingConfig {
                 timeout: PUBLIC_PING_TIMEOUT,
                 ..BatchPingConfig::default()
             };
             let results = ping_public_servers(&probe_node, &resp.servers, ping_cfg).await;
-            probe_node.close().await;
             let listings = resp
                 .servers
                 .into_iter()
