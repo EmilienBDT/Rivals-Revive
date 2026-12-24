@@ -91,9 +91,17 @@ pub struct ClientHandshakePayload {
     /// Optional base64-encoded JPEG avatar bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_base64: Option<String>,
+    /// When `true` (and `avatar_base64` is absent), clears any stale avatar stored on the host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remove_avatar: bool,
     /// List of official DLC identifiers installed locally on the client.
     #[serde(default)]
     pub installed_dlcs: Vec<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl fmt::Debug for ClientHandshakePayload {
@@ -107,6 +115,7 @@ impl fmt::Debug for ClientHandshakePayload {
                 "avatar_base64_len",
                 &self.avatar_base64.as_ref().map(String::len),
             )
+            .field("remove_avatar", &self.remove_avatar)
             .field("installed_dlcs", &self.installed_dlcs)
             .finish()
     }
@@ -154,6 +163,15 @@ pub enum ControlRequest {
         persona_id: Option<i64>,
         /// Desired routing behavior on the next `startMatchmaking` call.
         preference: WireSessionPreference,
+    },
+    /// Replaces or removes the player's avatar on the host (`avatar_base64: None` deletes it).
+    UpdateAvatar {
+        /// Optional `PersonaId` / UID target (falls back to the peer's handshake identity).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        persona_id: Option<i64>,
+        /// Optional base64-encoded JPEG avatar bytes; `None` removes the stored avatar.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        avatar_base64: Option<String>,
     },
 }
 
@@ -220,6 +238,13 @@ pub enum ControlResponse {
         ok: bool,
         /// Echoed preference value.
         preference: WireSessionPreference,
+    },
+    /// Acknowledgement for [`ControlRequest::UpdateAvatar`].
+    AvatarUpdated {
+        /// `true` when the target player identity was resolved and updated.
+        ok: bool,
+        /// `true` when an avatar is now stored for this player on the host.
+        has_avatar: bool,
     },
     /// Generic malformed/rejected control request error.
     Error {

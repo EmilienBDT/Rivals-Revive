@@ -4,16 +4,29 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-rust-version = "1.85"
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rr-app"
+path = "src/main.rs"
 
 [dependencies]
+iced.workspace = true
+image.workspace = true
 rr-api-types.workspace = true
-rr-client.workspace = true
 rr-core.workspace = true
-rr-network.workspace = true
-rr-protocol.workspace = true
-rr-server.workspace = true
 rr-system.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.29.0", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [lints]
 workspace = true

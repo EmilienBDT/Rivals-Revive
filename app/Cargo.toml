@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["EBONIGHTfr"]
 license = "MPL-2.0"
-rust-version = "1.91"
+rust-version = "1.92"
 
 [workspace.dependencies]
 rr-api-types = { path = "../shared/rr-api-types" }
@@ -33,7 +33,7 @@ chacha20poly1305 = "0.11.0"
 fluent-bundle = "0.16.0"
 getrandom = "0.4.4"
 hmac = "0.13.0"
-iced = "0.14.0"
+iced = { version = "0.14.0", features = ["tokio", "image-without-codecs", "svg"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 iroh = "1.7.0"
 md-5 = "0.11.0"

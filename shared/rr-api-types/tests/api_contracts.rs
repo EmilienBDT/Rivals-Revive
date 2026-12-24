@@ -321,9 +321,16 @@ fn control_rpc_roundtrip_validation_and_debug_redaction() -> TestResult {
         persona_id: Some(42_001),
         display_name: "EBONIGHTfr".to_string(),
         avatar_base64: Some(raw_avatar.clone()),
+        remove_avatar: false,
         installed_dlcs: vec!["DLC_1".to_string(), "DLC_2".to_string()],
     };
     payload.validate()?;
+    let payload_json = serde_json::to_string(&payload)?;
+    assert!(!payload_json.contains("remove_avatar"));
+
+    let legacy_json = r#"{"protocol_version":1,"display_name":"EBONIGHTfr","installed_dlcs":[]}"#;
+    let legacy_decoded: ClientHandshakePayload = serde_json::from_str(legacy_json)?;
+    assert!(!legacy_decoded.remove_avatar);
 
     let debug = format!("{payload:?}");
     assert!(!debug.contains(&raw_avatar));
@@ -354,13 +361,25 @@ fn control_rpc_roundtrip_validation_and_debug_redaction() -> TestResult {
             persona_id: None,
             preference: WireSessionPreference::CreateNewPrivate,
         },
+        ControlRequest::UpdateAvatar {
+            persona_id: Some(42_001),
+            avatar_base64: Some("QUJD".to_string()),
+        },
+        ControlRequest::UpdateAvatar {
+            persona_id: Some(42_001),
+            avatar_base64: None,
+        },
     ];
     for req in reqs {
         let json = serde_json::to_string(&req)?;
         let decoded: ControlRequest = serde_json::from_str(&json)?;
         assert_eq!(decoded, req);
     }
+    Ok(())
+}
 
+#[test]
+fn control_response_roundtrip() -> TestResult {
     let summary = WireSessionSummary {
         gid: 1001,
         name: "Redview Public #1".to_string(),
@@ -408,6 +427,10 @@ fn control_rpc_roundtrip_validation_and_debug_redaction() -> TestResult {
         ControlResponse::JoinPreferenceAck {
             ok: true,
             preference: WireSessionPreference::CreateNewPublic,
+        },
+        ControlResponse::AvatarUpdated {
+            ok: true,
+            has_avatar: false,
         },
         ControlResponse::Error {
             message: "bad request".to_string(),
